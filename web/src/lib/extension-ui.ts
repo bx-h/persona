@@ -49,6 +49,8 @@ export interface UIAction {
   values?: Record<string, string>;
   /** UI version 14: local DataModel mutation map (zero Hub roundtrip). */
   set?: Record<string, unknown>;
+  /** Ask the user for files first (the page's UIPlace.upload), upload them, and send the action with them. */
+  upload?: boolean;
 }
 
 /** A page pushed on the navigation stack (docs/extensions/extensions.md "Page navigation"): drawn with this state, by this ui (the same one
@@ -544,9 +546,12 @@ export const renderUI = (extension: string, ui: string, context?: UIContext, sta
 /** A press of a button (or a row): the action's id, the view's state, and the fields' values when it submits. */
 export const actUI = (extension: string, ui: string, action: string, opts: {
   context?: UIContext; state?: string; values?: Record<string, string>; manager?: string; client?: ScopedAssistantClient;
+  /** The finished uploads of an action with upload (lib/extension-upload.ts). */
+  uploads?: string[];
 } = {}) =>
   requestUI<UIActionResult>(uiPath(extension, ui), {
     context: uiContext(opts.context), ...(opts.state ? { state: opts.state } : {}), action, ...(opts.values ? { values: opts.values } : {}),
+    ...(opts.uploads?.length ? { uploads: opts.uploads } : {}),
   }, opts.manager, opts.client).then((r) => ({
     ...r,
     view: r.view ? readView(r.view) : undefined,
