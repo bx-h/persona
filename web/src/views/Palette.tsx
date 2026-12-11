@@ -13,6 +13,8 @@ import { useHerdrTabName } from "../lib/agents-display";
 import { appCommands, commandKeys, contextCommands, filterCommands, inboxHits, matchPaletteWords, orderGroups, parseQuery, placeHits, openPaletteWith, setPaletteQuery, terminalHits, usePalette, type InboxHit, type MachinePanes, type PaletteCommand, type PaletteContext, type PlaceHit, type PlaceInput, type TerminalHit } from "../lib/palette";
 import { isDone, itemRoute, needFullInbox, useInbox, type InboxItem } from "../lib/inbox";
 import { useNavPages, type NavPage } from "./Sidebar";
+import type { UIPlace } from "../lib/extension-ui-slots";
+import { toggleExtensionPanel } from "../lib/panel";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import type { EvidenceSnippet } from "../lib/agent-chatlist-filter";
 import { storedValue } from "../lib/compatibility";
@@ -136,6 +138,9 @@ function score(s: Session, q: string, machine: string, persona = false, preferTa
 
 const HOME: Route = { name: "home" };
 const NO_INTERACTIONS: Interaction[] = [];
+const NO_SIDE_PANELS: PaletteSidePanel[] = [];
+/** An extension's side panel page ⌘K opens beside the page, with the assistant whose extension it is. */
+export type PaletteSidePanel = Pick<UIPlace, "extension" | "id" | "title" | "extension_name"> & { manager?: string };
 const NO_SESSIONS_BY_MACHINE: Record<string, Session[]> = {};
 const NO_CONVERSATIONS: Session[] = [];
 const NO_FEATURES: string[] = [];
@@ -211,6 +216,8 @@ export interface PaletteProps {
   inboxItems?: readonly InboxItem[];
   /** Controlled navigation pages for "Go to"; skips `useNavPages()`. */
   pages?: readonly PaletteNavPage[];
+  /** Controlled extension side panel pages for "Go to" (they open beside the page); skips `useExtensionSlot("side_panel")`. */
+  sidePanels?: readonly PaletteSidePanel[];
   /** Controlled recent chats ledger; skips `useRecentChats()`. */
   recentChats?: PaletteRecentChats;
   /** Controlled shortcut bindings; skips `useBindings()`. */
@@ -291,6 +298,7 @@ interface PaletteSources {
   searchOn: boolean;
   inboxItems: readonly InboxItem[];
   pages: readonly PaletteNavPage[];
+  sidePanels: readonly PaletteSidePanel[];
   recentChats: PaletteRecentChats;
   bindings: Bindings;
   preferTab: boolean;
@@ -356,6 +364,7 @@ export function Palette(props: PaletteProps) {
           searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
           inboxItems: props.inboxItems!,
           pages: props.pages!,
+          sidePanels: props.sidePanels ?? NO_SIDE_PANELS,
           recentChats: props.recentChats!,
           bindings: props.bindings ?? EMPTY_BINDINGS,
           preferTab: props.preferTab ?? false,
@@ -391,7 +400,7 @@ function DefaultPaletteSources(props: PaletteProps) {
   const several = useScope().several;
   const defaultBindings = useBindings();
   const defaultInboxItems = useInbox((s) => s.items);
-  const { all: defaultPages } = useNavPages();
+  const { all: defaultPages, sidePanels: defaultSidePanels } = useNavPages();
   const features = props.features ?? defaultFeatures;
   const pins = props.pins ?? defaultPins;
   const todosSupported = props.todosSupported ?? defaultTodosSupported;
@@ -425,6 +434,7 @@ function DefaultPaletteSources(props: PaletteProps) {
         searchOn: Boolean(props.searchAssistant) || features.includes("assistant_search"),
         inboxItems: props.inboxItems ?? defaultInboxItems,
         pages: props.pages ?? defaultPages,
+        sidePanels: props.sidePanels ?? defaultSidePanels ?? NO_SIDE_PANELS,
         recentChats: props.recentChats ?? defaultRecentChats,
         bindings: props.bindings ?? defaultBindings,
         preferTab: props.preferTab ?? defaultPreferTab,
@@ -602,7 +612,7 @@ function PaletteView({
 }: PaletteViewProps) {
   const {
     route, listShown, q, hasControlledQuery, setQ, sessions, assistant, machines, pins, interactions,
-    completeList, panesOn, searchOn, inboxItems, pages, recentChats, bindings, preferTab, owner, epoch, revision, isDeleted, features,
+    completeList, panesOn, searchOn, inboxItems, pages, sidePanels, recentChats, bindings, preferTab, owner, epoch, revision, isDeleted, features,
   } = sources;
   const homeOn = features.includes(HOME_FEATURE);
   const account = JSON.stringify([owner, epoch]);
@@ -688,6 +698,7 @@ function PaletteView({
   // the pages come anew each render: kept by what they are, so the list (and the highlight under it) stays put
   const hasAssistant = Boolean(assistant);
   const pagesKey = pages.map((p) => [p.k, p.label, p.icon, p.navIconUrl ?? "", formatHref(p.to)].join("\u0001")).join("\n");
+  const sidePanelsKey = sidePanels.map((p) => [p.extension, p.id, p.title, p.extension_name ?? "", p.manager ?? ""].join("\u0001")).join("\n");
   const places = useMemo<PlaceInput[]>(
     () => [
       ...(hasAssistant ? [{ key: "persona", title: t("palette.place_persona"), icon: "home" as const, to: { name: "persona" } as Route }, { key: "history", title: t("sidebar.all_chats"), icon: "list" as const, to: { name: "history" } as Route }] : []),
@@ -697,9 +708,19 @@ function PaletteView({
       // the Terminal page (/shell) where the hub opens My terminals; else the Terminals list (#4754), to open one and type
       ...(homeOn ? [{ key: "shell", title: t("sidebar.nav_shell"), icon: "terminal" as const, to: { name: "shell" } as Route }]
         : panesOn ? [{ key: "terminals", title: t("palette.place_terminals"), icon: "terminal" as const, to: { name: "terminal", view: "terminals" } as Route }] : []),
-    ].map((p) => ({ ...p, words: agentSearch?.placeWords(p.key) ?? "" })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` is new each render; pagesKey says what it holds
-    [hasAssistant, pagesKey, panesOn, homeOn, agentSearch],
+      // an extension's side panel pages (docs/extensions/extensions.md "Side panel pages"): opened beside the page, not
+      // instead of it; found by their own title too
+      ...sidePanels.map((p) => ({
+        key: `side-panel:${p.extension}/${p.id}`,
+        title: t("extensions-extensionslots.side_panel_place", { title: p.title }),
+        icon: "sidebar" as const,
+        to: { name: "extension", extension: p.extension, ui: p.id } as Route,
+        run: () => toggleExtensionPanel(p.extension, p.id, p.manager),
+        words: [p.title, p.extension_name].filter(Boolean).join(" "),
+      })),
+    ].map((p) => ({ ...p, words: [("words" in p ? p.words : "") as string, agentSearch?.placeWords(p.key) ?? ""].filter(Boolean).join(" ") })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `pages` and `sidePanels` are new each render; their keys say what they hold
+    [hasAssistant, pagesKey, sidePanelsKey, panesOn, homeOn, agentSearch],
   );
   const rows = useRef<(HTMLButtonElement | null)[]>([]);
   const list = useRef<HTMLDivElement>(null);
@@ -979,7 +1000,10 @@ function PaletteView({
     if (r.kind === "command") r.cmd.run();
     else if (r.kind === "file") openFile(r);
     else if (r.kind === "inbox") go(inboxRouteFor(r.hit.item));
-    else if (r.kind === "place") go(r.hit.place.to);
+    else if (r.kind === "place") {
+      if (r.hit.place.run) r.hit.place.run();
+      else go(r.hit.place.to);
+    }
     else {
       if (r.kind === "session" && r.hit.s.archived && !r.hit.assistant) noteArchived(r.hit.s, true);
       go(r.hit.to);

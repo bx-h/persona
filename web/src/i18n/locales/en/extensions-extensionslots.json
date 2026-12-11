@@ -9,5 +9,8 @@
   "card_see_all": "See all",
   "page_unavailable": "This assistant doesn't have this page",
   "back": "Back",
-  "back_to_main": "Back to main chat"
+  "back_to_main": "Back to main chat",
+  "open_in_side_panel": "Open in side panel",
+  "close_side_panel": "Close side panel",
+  "side_panel_place": "{title} in side panel"
 }
