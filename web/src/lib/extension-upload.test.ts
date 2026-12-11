@@ -22,7 +22,7 @@ describe("checking the files first", () => {
     expect(uploadProblem(spec, [{ name: "a.pdf", size: 1 }])).toBe("a.pdf isn't one of the types this page takes (.epub, .txt)");
     expect(uploadProblem(spec, [{ name: "a.txt", size: 11 }])).toBe("a.txt is larger than 10 B");
     expect(uploadProblem(spec, [{ name: "a.txt", size: 1 }, { name: "b.txt", size: 1 }, { name: "c.txt", size: 1 }])).toBe("Choose at most 2 files");
-    expect(uploadProblem({ accept: [".txt"], max_bytes: 10 }, [{ name: "a.txt", size: 1 }, { name: "b.txt", size: 1 }])).toBe("Choose at most 1 files");
+    expect(uploadProblem({ accept: [".txt"], max_bytes: 10 }, [{ name: "a.txt", size: 1 }, { name: "b.txt", size: 1 }])).toBe("Choose at most 1 file");
     expect(uploadProblem(spec, [{ name: "txt", size: 1 }])).not.toBeNull();
   });
 
