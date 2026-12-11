@@ -10,7 +10,7 @@
   "page_unavailable": "このアシスタントにはこのページがありません",
   "back": "戻る",
   "back_to_main": "メインチャットに戻る",
-  "open_in_side_panel": "サイドパネルで開く",
-  "close_side_panel": "サイドパネルを閉じる",
+  "side_panel_open": "サイドパネルで開く",
+  "side_panel_close": "サイドパネルを閉じる",
   "side_panel_place": "{title}をサイドパネルで開く"
 }

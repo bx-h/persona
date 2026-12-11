@@ -156,7 +156,7 @@ export function ExtensionNavPage({ extension, ui, state: routeState, onToggleSid
         {sidePanel && (
           <IconButton
             icon="sidebar"
-            label={t(panelOpen ? "extensions-extensionslots.close_side_panel" : "extensions-extensionslots.open_in_side_panel")}
+            label={t(panelOpen ? "extensions-extensionslots.side_panel_close" : "extensions-extensionslots.side_panel_open")}
             pressed={panelOpen}
             onClick={() => toggleExtensionPanel(extension, sidePanel.id, slotManager)}
           />

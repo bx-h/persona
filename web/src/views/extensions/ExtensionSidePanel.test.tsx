@@ -67,11 +67,11 @@ describe("the extension's page", () => {
     state.places = [shelf, reader];
     await act(async () => root.render(<ExtensionNavPage extension="bookshelf" ui="shelf" onToggleSidebar={() => {}} />));
     await settle();
-    const open = button(t("extensions-extensionslots.open_in_side_panel"));
+    const open = button(t("extensions-extensionslots.side_panel_open"));
     expect(open).not.toBeNull();
     await act(async () => open!.click());
     expect(getPanel()).toEqual({ kind: "extension", extension: "bookshelf", ui: "reader" });
-    const close = button(t("extensions-extensionslots.close_side_panel"));
+    const close = button(t("extensions-extensionslots.side_panel_close"));
     expect(close?.getAttribute("aria-pressed")).toBe("true");
     await act(async () => close!.click());
     expect(getPanel()).toBeNull();
@@ -81,7 +81,7 @@ describe("the extension's page", () => {
     state.places = [shelf, { ...reader, extension: "other" }];
     await act(async () => root.render(<ExtensionNavPage extension="bookshelf" ui="shelf" onToggleSidebar={() => {}} />));
     await settle();
-    expect(button(t("extensions-extensionslots.open_in_side_panel"))).toBeNull();
+    expect(button(t("extensions-extensionslots.side_panel_open"))).toBeNull();
   });
 });
 
