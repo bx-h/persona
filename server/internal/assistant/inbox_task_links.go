@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -57,6 +58,7 @@ func (s *Service) inboxTodoBacklinks(ctx context.Context, ids []string) ([]db.In
 }
 
 func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[string]bool) (inboxview.TaskBatch, error) {
+	ctx = s.moduleRuntime.Capture(ctx)
 	cfg, _ := s.settingsLastGood(ctx)
 	rows, err := s.collectTodoReadRows(ctx, false, false, ids, zoneOf(cfg.Timezone))
 	if err != nil {
@@ -66,10 +68,10 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 	if views.err != nil || views.taskListErr != nil {
 		return inboxview.TaskBatch{}, errors.Join(views.err, views.taskListErr)
 	}
-	tasks := make(map[string]assistantwire.TaskSummary)
-	personal := make(map[string]assistantwire.InboxLinkedPersonalTodo)
-	hints := make(map[string]inboxview.TaskOwnerHints)
-	var listedIDs []string
+	tasks, personal, hints := make(map[string]assistantwire.TaskSummary), make(map[string]assistantwire.InboxLinkedPersonalTodo), make(map[string]inboxview.TaskOwnerHints)
+	// Without the personal checklist, Tasks lists every owner to-do (#26743): each linked one is a task, shown once.
+	modules := s.moduleKernel(ctx)
+	checklist, listedIDs := modules.Loaded(modapi.PersonalTodosModule), []string(nil)
 	for i, row := range rows {
 		view := views.tasks[i]
 		if view.listed {
@@ -82,7 +84,7 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 			agentMID, agentSID := activeTaskAgent(row.Agents)
 			hints[row.ID] = inboxview.NewTaskOwnerHints(row.DirectionID, sup, row.Origin, agentMID, agentSID)
 		}
-		if captured, ok := backlinks[row.ID]; ok && !isAskTodo(row.ID) && !row.isConcern() && personalTodoMember(row.Todo, view.listed, captured) {
+		if captured, ok := backlinks[row.ID]; ok && checklist && !isAskTodo(row.ID) && !row.isConcern() && personalTodoMember(row.Todo, view.listed, captured) {
 			personal[row.ID] = assistantwire.InboxLinkedPersonalTodo{ID: wireids.TodoID(row.ID), Title: row.Title, Done: row.DoneAt != nil}
 		}
 	}
@@ -91,7 +93,7 @@ func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[str
 		return batch, nil
 	}
 	var progress map[string]db.TaskWorkspaceProgressRow
-	if s.modules != nil && s.modules.Loaded("task-workspace") {
+	if modules.Loaded("task-workspace") {
 		if st, ok := s.store().(inboxview.TaskWorkspaceProgressStore); ok {
 			if p, pErr := st.ListTaskWorkspaceProgress(ctx, listedIDs); pErr != nil {
 				s.logf("inbox: read task workspace progress: %v", pErr)
@@ -171,10 +173,8 @@ func (s *Service) inboxOwnerDirectory(ctx context.Context, cfg Settings) inboxvi
 
 var inboxTaskURL = lazyre.New(`https?://[^\s<>"\x60]+`)
 
-func githubRef(repo string, n uint64) string          { return taskapp.GitHubRef(repo, n) }
-func inboxLinkRef(raw string) (string, string)        { return taskapp.InboxLinkRef(raw) }
-func inboxRefs(text string, issuesOnly bool) []string { return taskapp.InboxRefs(text, issuesOnly) }
-func inboxBareRefs(text string) []uint64              { return taskapp.InboxBareRefs(text) }
+func githubRef(repo string, n uint64) string   { return taskapp.GitHubRef(repo, n) }
+func inboxLinkRef(raw string) (string, string) { return taskapp.InboxLinkRef(raw) }
 
 func inboxItemLinkMeta(it *InboxItem) (source, title, rawURL string, provider assistantwire.ExternalProvider) {
 	if it == nil {
@@ -212,12 +212,11 @@ func matchTaskOf(t Todo) taskapp.MatchTask {
 	return taskapp.NewMatchTask(t.ID, t.PRURL, t.PRs, t.Title, t.Notes, func(repo string) bool { return taskOfRepo(t, repo) })
 }
 
-func matchItemOf(it *InboxItem) taskapp.MatchItem {
-	rawURL, own, repo := connectorURL(it), inboxItemNumber(it), ""
-	if own != 0 {
-		repo = inboxScopeOf(it).repo
+func inboxTaskLinkInputsOf(it *InboxItem) taskapp.InboxTaskLinkInputs {
+	if c := it.Connector; c != nil {
+		return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, c.URL, c.Thread, c.Tags)
 	}
-	return taskapp.NewMatchItem(it.Title+" "+it.Preview+" "+it.Context+" "+rawURL, repo, own, rawURL)
+	return taskapp.NewInboxTaskLinkInputs(it.Source, it.Title, it.Preview, it.Context, "", "", nil)
 }
 
 func inboxItemPR(it *InboxItem) string { return taskapp.InboxItemPR(connectorURL(it)) }
@@ -234,18 +233,13 @@ func (s *Service) inboxTaskDeliversPR(ctx context.Context, id, ref string) bool 
 	})
 }
 
-func inboxClosesIndex(items map[string]*InboxItem, excluded func(*InboxItem) bool) map[string][]uint64 {
+func (b *inboxBook) inboxClosesIndexLocked(excluded func(*InboxItem) bool) map[string][]uint64 {
 	out := map[string][]uint64{}
-	for _, it := range items {
-		pr := inboxItemNumber(it)
-		if pr == 0 || excluded != nil && excluded(it) || !strings.Contains(connectorURL(it), "/pull/") {
+	for _, it := range b.items {
+		if !strings.Contains(connectorURL(it), "/pull/") || excluded != nil && excluded(it) {
 			continue
 		}
-		for _, ref := range taskapp.ExtractClosingIssues(inboxScopeOf(it).repo, pr, it.Title+"\n"+it.Preview+"\n"+it.Context) {
-			if !slices.Contains(out[ref], pr) {
-				out[ref] = append(out[ref], pr)
-			}
-		}
+		b.taskLinkCache.Lookup(it.ID, inboxTaskLinkInputsOf(it)).AddClosingIssues(out)
 	}
 	return out
 }
@@ -349,6 +343,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 	var candidates []taskapp.URLCandidate
 	candItems := map[string]*InboxItem{}
 	b.mu.Lock()
+	b.taskLinkCache.Prune(func(id string) bool { return b.items[id] != nil }) // Drop deleted items so the cache can shrink.
 	for _, it := range b.items {
 		if itemVisibilityExcludedLocked(it) || it.externallyRouted() || !inboxTaskLinkEligible(it) {
 			continue
@@ -373,12 +368,13 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 		if it.Agent == nil || it.Agent.TodoID == "" {
 			if closes == nil {
-				closes = inboxClosesIndex(b.items, itemVisibilityExcludedLocked)
+				closes = b.inboxClosesIndexLocked(itemVisibilityExcludedLocked)
 			}
-			id := idx.Match(matchItemOf(it), closes)
+			entry := b.taskLinkCache.Lookup(it.ID, inboxTaskLinkInputsOf(it))
+			id := idx.Match(entry.MatchItem(), closes)
 			if id == "" {
 				if u := inboxOpenPR(it); u != "" {
-					repo, n := inboxScopeOf(it).repo, inboxItemNumber(it)
+					repo, n := entry.Scope()
 					if n != 0 && !idx.HasPRTarget(githubRef(repo, n)) {
 						id = acceptedPRs[u].ID
 					}
@@ -395,7 +391,8 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		}
 	}
 	b.mu.Unlock()
-	if admitted := taskapp.PersistURLCandidates(ctx, s.store(), s.logf, candidates, time.Now().UTC()); len(admitted) > 0 {
+	admitted := taskapp.PersistURLCandidates(ctx, s.store(), s.logf, candidates, time.Now().UTC())
+	if len(admitted) > 0 {
 		b.mu.Lock()
 		for _, c := range admitted {
 			it := candItems[c.ItemID()]
@@ -424,6 +421,13 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 		if !failed[it.ID] {
 			kept = append(kept, it)
 		}
+	}
+	// handPass runs the forward pass before this exact-link pass, so a link newly
+	// admitted here (an event arrived before its task/PR binding existed) would wait
+	// for the next collection round. Re-trigger the single-flight forward now; the
+	// forward ledger makes the extra pass idempotent (#26188).
+	if len(admitted) > 0 && s.inboxTodoForwardOn(ctx) {
+		s.forwardInboxSoon(ctx)
 	}
 	s.superviseInbox(ctx, kept, linked)
 	s.fileTaskDone(ctx, kept)
@@ -940,7 +944,8 @@ func (s *Service) matchInboxTaskURL(ctx context.Context, target *InboxItem) stri
 		idx.Add(matchTaskOf(t), repos[t.ID])
 	}
 	s.inbox.mu.Lock()
-	closes := inboxClosesIndex(s.inbox.items, func(it *InboxItem) bool { return it.VisibilityExcluded })
+	closes := s.inbox.inboxClosesIndexLocked(func(it *InboxItem) bool { return it.VisibilityExcluded })
+	item := inboxTaskLinkInputsOf(target).MatchItem()
 	s.inbox.mu.Unlock()
-	return idx.Match(matchItemOf(target), closes)
+	return idx.Match(item, closes)
 }

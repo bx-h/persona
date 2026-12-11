@@ -54,7 +54,7 @@ func routePatterns(t *testing.T) []string {
 			})
 		}
 	}
-	for _, p := range slices.Concat(assistantwire.Routes, assistantwire.InboxRoutes, assistantwire.SocketRoutes, devicewire.Routes, devicewire.ShareRoutes, devicewire.MetricsRoutes, devicewire.UsageRoutes, devicewire.AdminUsageRoutes, extwire.Routes) {
+	for _, p := range slices.Concat(assistantwire.Routes, assistantwire.InboxRoutes, assistantwire.SocketRoutes, devicewire.Routes, devicewire.ShareRoutes, devicewire.MetricsRoutes, devicewire.UsageRoutes, devicewire.AdminUsageRoutes, devicewire.ContentSearchRoutes, extwire.Routes) {
 		seen[p] = true // the manager's, relayed
 	}
 	return slices.Sorted(func(yield func(string) bool) {
@@ -220,6 +220,8 @@ func TestRepoMirrorsRequireFullCredentials(t *testing.T) {
 	patterns := routePatterns(t)
 	for _, pattern := range []string{
 		"GET /api/v1/assistant/repositories/mirrors",
+		"GET /api/v1/assistant/repositories/mirrors/defaults",
+		"PUT /api/v1/assistant/repositories/mirrors/defaults",
 		"GET /api/v1/assistant/repositories/{id}/mirrors/{machine_id}",
 		"PUT /api/v1/assistant/repositories/{id}/mirrors/{machine_id}",
 		"POST /api/v1/assistant/repositories/{id}/mirrors/{machine_id}/sync",

@@ -3,6 +3,7 @@
 // Text files come a page (2 MB) at a time; only the lines on screen are rendered, so big files stay smooth.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, isAbort } from "../../../lib/api";
+import { downloadHubFile, isHubApiURL, signURL, useSignedURL } from "../../../lib/url-sign";
 import { ModuleFilePreview } from "../../../core/ModuleFilePreview";
 import {
   base64Bytes,
@@ -12,6 +13,7 @@ import {
   fileName,
   isMachineRef,
   joinPath,
+  linkLine,
   markdownChunks,
   prettyJSON,
   resolveRef,
@@ -29,13 +31,13 @@ import { Button, copyText, cx, IconButton, Loading, toast } from "../../../ui/at
 import { Icon } from "../../../ui/icons";
 import { Markdown } from "../../../ui/Markdown";
 import { MarkdownFileLinks } from "../../../ui/markdown-context";
-import { scrollBehavior } from "../../../ui/stream/motion";
 import { ImageViewer, type ViewerImage } from "../../chat/ImageViewer";
 import { useImagePinch, viewTransform } from "./image-pinch";
-import { PanelHeader } from "../../../ui/PanelHeader";
+import { PanelHeader, type PanelHeaderTitleButton } from "../../../ui/PanelHeader";
 import { TOKEN_CLASS } from "./file-data";
 import { GutterNumber, LineBox, useLinePick, type LinePick } from "./LineComment";
-import { BackHeader, Empty, FileGlyph, Segmented, useWindow } from "./parts";
+import { BackHeader, Empty, FileGlyph, Segmented, useStoredFlag, useWindow } from "./parts";
+import { CODE_WRAP_KEY, firstVisibleCodeLine, scrollToCodeLine, useWrappedWindow, WRAP_DIRECT_LIMIT } from "./code-wrap";
 import { HeaderActions, type HeaderAction } from "../../../ui/HeaderActions";
 import type { MenuItem } from "../../../ui/menu-model";
 import { parseNotebook } from "../../../lib/notebook";
@@ -56,6 +58,18 @@ import { lazyOverlay } from "../../LazyOverlay";
 import { defaultReviewTitle } from "../../../sharing/review-assets";
 import { matchReviewSnapshotForFile, useReviewSnapshots } from "../../../sharing/review-unread";
 import { FileExternalReviewsBanner } from "./FileExternalReviewsBanner";
+import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../../lib/viewport";
+import {
+  FILE_EDIT,
+  FILE_PREVIEW_HISTORY,
+  FILE_PREVIEW_RELOAD,
+  FILE_PUBLISH_REVIEW,
+  FILE_REVIEW_COMMENTS,
+  FILE_VIEW_MODE,
+  projectFilePreviewToolbar,
+  type FilePreviewToolbarEntryID,
+} from "./file-preview-toolbar-placements";
 
 const ReviewShareDialog = lazyOverlay(() => import("../../../sharing/ReviewShareDialog").then((m) => m.default));
 
@@ -113,7 +127,7 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
   // Each identity/reload owns its pages and callbacks. An old all()/more() must never borrow a new document.
   const s = useMemo(() => ({
     mid, path, cwd, reloads,
-    gen: 0, active: true, file: null as FileContent | null, pages: [] as string[], next: 0,
+    gen: 0, active: true, ac: null as AbortController | null, file: null as FileContent | null, pages: [] as string[], next: 0,
     pending: null as Promise<boolean> | null, complete: false, revision: "", changed: false, error: "", missing: false, pageError: "",
   }), [mid, path, cwd, reloads]);
 
@@ -121,6 +135,7 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
     const gen = ++s.gen;
     s.active = true;
     const ac = new AbortController();
+    s.ac = ac;
     api<FileContent>(fileURL(s.mid, s.path, s.cwd), { signal: ac.signal })
       .then((f) => {
         if (!s.active || gen !== s.gen) return;
@@ -141,17 +156,23 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
           bump();
         }
       });
-    return () => { s.active = false; ++s.gen; ac.abort(); };
+    return () => {
+      s.active = false;
+      ++s.gen;
+      ac.abort();
+      if (s.ac === ac) s.ac = null;
+    };
   }, [s]);
 
   const more = useCallback(async () => {
     if (!s.active || !s.file || s.changed || s.next <= 0 || s.pending) return false;
     const gen = s.gen;
     const offset = s.next;
+    const signal = s.ac?.signal;
     s.pageError = "";
     s.pending = (async () => {
       try {
-        const f = await api<FileContent>(fileURL(s.mid, s.path, s.cwd, offset));
+        const f = await api<FileContent>(fileURL(s.mid, s.path, s.cwd, offset), signal ? { signal } : undefined);
         if (!s.active || gen !== s.gen) return false;
         // Compare every known revision, including across legacy pages without one. Missing metadata is not proof
         // of equality: accept it for compatibility, but do not label the combined text with a verified revision.
@@ -170,7 +191,7 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
         s.complete = next <= 0;
         return true;
       } catch (e) {
-        if (s.active && gen === s.gen) s.pageError = errorText(e);
+        if (!isAbort(e) && s.active && gen === s.gen) s.pageError = errorText(e);
         return false;
       } finally {
         if (s.active && gen === s.gen) {
@@ -212,6 +233,8 @@ export function useFileDoc(mid: string, path: string, cwd?: string): FileDoc {
   const reload = useCallback(() => {
     s.active = false; // retire even a response delivered before React commits the reload
     ++s.gen;
+    s.ac?.abort();
+    s.ac = null;
     setReloads((n) => n + 1);
   }, [s]);
   const text = useMemo(() => s.pages.join(""), [s.pages]);
@@ -226,6 +249,13 @@ type Mode = "rendered" | "source";
  * One file (or folder) with its header: back (in a stack) or the file's icon, the name and path, the Markdown / JSON
  * switch, copy path, download. `onOpenPath` opens another path it links to (a folder's entry, a Markdown link).
  */
+export interface FileViewTitleTrigger {
+  onClick: () => void;
+  expanded: boolean;
+  controls: string;
+  buttonRef?: React.Ref<HTMLButtonElement>;
+}
+
 export function FileView({
   mid,
   sid,
@@ -235,11 +265,13 @@ export function FileView({
   lineTo,
   markdown,
   leading,
+  titleTrigger,
   readOnly,
   onBack,
   onClose,
   onOpenPath,
   onShowInFolder,
+  onShowHistory,
   onMissing,
 }: {
   mid: string;
@@ -253,13 +285,17 @@ export function FileView({
   markdown?: MarkdownAnchor;
   /** Optional leading control in the header (e.g. directory tree toggle in the File Workbench). */
   leading?: React.ReactNode;
+  /** Optional interactive trigger on the file name/path title area (e.g. header file-tree popover). */
+  titleTrigger?: FileViewTitleTrigger;
   /** Suppresses edit, Show in Files, and line comments while keeping reads and downloads available. */
   readOnly?: boolean;
   onBack?: () => void;
   onClose: () => void;
-  onOpenPath: (path: string) => void;
+  onOpenPath: (path: string, line?: number) => void;
   /** Show in Files (#5827): the Files panel at the file's folder with the file marked. */
   onShowInFolder?: (path: string) => void;
+  /** Optional file history handler for `core/files.preview-history`. */
+  onShowHistory?: () => void;
   /** The file is not on the computer: the caller shows something else instead of a page saying so. */
   onMissing?: () => void;
 }) {
@@ -269,30 +305,42 @@ export function FileView({
   // Where the file was asked for: a path the conversation gave relative is in its folder.
   const askedAt = !cwd || /^[/~]/.test(path) || WINDOWS_PATH.test(path) ? path : joinPath(cwd, path);
   // Preview or Source as last chosen for this file, kept in this browser (lib/panel-memory.ts, #25359); a line asked for is
-  // in the source, an anchor in the preview
-  const [mode, setShownMode] = useState<Mode>(() => (line ? "source" : markdown ? "rendered" : keptSource(mid, askedAt) ? "source" : "rendered"));
+  // in the source, an anchor in the preview. Scoped to the navigation target so reusing FileView across prop updates resyncs immediately.
+  const markdownKey = markdown ? `${markdown.path}\0${markdown.block.join(",")}\0${markdown.offset}\0${markdown.exact}\0${markdown.prefix}\0${markdown.suffix}` : "";
+  const modeTarget = `${mid}\0${askedAt}\0${line ?? ""}\0${markdownKey}`;
+  const defaultMode: Mode = line ? "source" : markdown ? "rendered" : keptSource(mid, askedAt) ? "source" : "rendered";
+  const [modeState, setModeState] = useState<{ target: string; mode: Mode }>(() => ({ target: modeTarget, mode: defaultMode }));
+  const mode: Mode = modeState.target === modeTarget ? modeState.mode : defaultMode;
   const setMode = (m: Mode) => {
-    setShownMode(m);
+    setModeState({ target: modeTarget, mode: m });
     keepSource(mid, askedAt, m === "source");
   };
   const keep = { mid, path: askedAt, view: mode };
   useEffect(() => {
     if (doc.missing) onMissing?.();
   }, [doc.missing, onMissing]);
-  const [saving, setSaving] = useState(false);
+  const fileScope = `${mid}\0${cwd ?? ""}\0${path}`;
+  const [savingScope, setSavingScope] = useState<string | null>(null);
+  const saving = savingScope === fileScope;
+  const downloadGen = useRef(0);
+  useEffect(() => () => { downloadGen.current += 1; }, [fileScope]);
   const features = useStore((s) => s.features);
   // Edit (#5829): text files up to 1 MB read whole, where the hub writes files
   const canWrite = !readOnly && hubHas(features, FILE_WRITE_FEATURE);
   const canPreviewArchive = hubHas(features, FILE_ARCHIVE_FEATURE);
   const isArchive = Boolean(f && kind === "binary" && isArchiveFile(f.name, f.mime));
-  const [editing, setEditing] = useState(false);
-  const [reviewDialog, setReviewDialog] = useState<{ mode: "publish" } | { mode: "manage"; reviewId: string } | null>(null);
+  const [editingState, setEditingState] = useState<{ scope: string; open: boolean }>({ scope: fileScope, open: false });
+  const editing = !readOnly && editingState.scope === fileScope && editingState.open;
+  const setEditing = (open: boolean) => setEditingState({ scope: fileScope, open });
+  const [reviewDialogState, setReviewDialogState] = useState<{
+    scope: string;
+    value: { mode: "publish" } | { mode: "manage"; reviewId: string } | null;
+  }>({ scope: fileScope, value: null });
+  const reviewDialog = reviewDialogState.scope === fileScope ? reviewDialogState.value : null;
+  const setReviewDialog = (value: { mode: "publish" } | { mode: "manage"; reviewId: string } | null) =>
+    setReviewDialogState({ scope: fileScope, value });
   const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
   const reviewSnapshots = useReviewSnapshots();
-
-  useEffect(() => {
-    setReviewDialog(null);
-  }, [mid, path]);
 
   // JSON is indented from the whole text: read the rest first (as the app does), up to a cap.
   const cap = kind === "notebook" ? MAX_NOTEBOOK : kind === "html" ? MAX_HTML : MAX_JSON;
@@ -323,27 +371,27 @@ export function FileView({
   }, [kind, doc.next, doc.text]);
 
   const download = async () => {
-    if (!f || doc.changed) return;
+    if (!f || doc.changed || saving) return;
     // A paged text file goes through file/download too: the pages read here may stop at a cap or a failed page, which
     // would save a truncated copy. Only a node that sends `revision` with stream=1 is known to serve file.chunk (both
     // are newer than paging); an older one would answer 409 node_outdated, so it keeps the Blob of the pages read.
     const pagedWhole = typeof f.data !== "string" && doc.next > 0 && !!f.revision;
     if (f.stream || pagedWhole) {
       // the hub sends it as an attachment, by Range: the browser saves it without holding it here
-      const a = document.createElement("a");
-      a.href = fileDownloadURL(mid, f.path, cwd);
-      a.download = f.name || fileName(path);
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      void downloadHubFile(fileDownloadURL(mid, f.path, cwd), f.name || fileName(path)).catch(
+        (e) => !isAbort(e) && toast(t("session-files-fileview.download_failed", { error: errorText(e) }), "error"),
+      );
       return;
     }
-    setSaving(true);
+    const gen = ++downloadGen.current;
+    const scope = fileScope;
+    setSavingScope(scope);
     try {
       const blob =
         typeof f.data === "string"
           ? new Blob([base64Bytes(f.data)], { type: f.mime || "application/octet-stream" })
           : new Blob([await doc.all()], { type: `${f.mime || "text/plain"};charset=utf-8` });
+      if (downloadGen.current !== gen) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -353,9 +401,13 @@ export function FileView({
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 30_000);
     } catch (e) {
-      if (!isAbort(e)) toast(t("session-files-fileview.download_failed", { error: errorText(e) }), "error");
+      if (downloadGen.current === gen && !isAbort(e)) toast(t("session-files-fileview.download_failed", { error: errorText(e) }), "error");
     } finally {
-      setSaving(false);
+      // Release this download's own scope even when a navigation changed the
+      // generation: the scope guard below only clears the flag if it still
+      // belongs to this download's file, so an obsolete in-flight download can
+      // never leave the revisited file's control permanently disabled (#26598 P2).
+      setSavingScope((cur) => (cur === scope ? null : cur));
     }
   };
 
@@ -380,61 +432,143 @@ export function FileView({
     : kind === "notebook" && notebook?.nb ? [["rendered", t("session-files-fileview.mode_notebook")], ["source", t("session-files-fileview.mode_source_file")]]
     : kind === "sheet" && typeof f?.text === "string" ? [["rendered", t("session-files-fileview.mode_sheet")], ["source", t("session-files-fileview.mode_source_file")]]
     : null;
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const toolbarPlacement = useMemo(
+    () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const problem = f ? editProblem(f, doc.next === 0) : null;
   const downloadLabel = saving ? t("session-files-fileview.downloading") : t("session-files-fileview.download");
-  // the buttons fold into ⋯ from the end as the panel narrows, the switch last (ui/HeaderActions.tsx)
-  const items: HeaderAction[] = [
-    ...(views ? [{
+  const governedActions: Record<FilePreviewToolbarEntryID, HeaderAction | null> = {
+    [FILE_VIEW_MODE]: views ? {
       key: "view",
-      node: <Segmented label={t("session-files-fileview.view_mode")} value={mode} onChange={setMode} options={views} />,
+      node: (
+        <span data-ui-placement={FILE_VIEW_MODE} className="inline-flex shrink-0 items-center">
+          <Segmented label={t("session-files-fileview.view_mode")} value={mode} onChange={setMode} options={views} />
+        </span>
+      ),
       menu: views.map(([v, text]): MenuItem => ({ key: `view-${v}`, label: text, icon: v === "source" ? "code" : "eye", radio: true, checked: v === mode, onSelect: () => setMode(v) })),
-    }] : []),
-    ...(canWrite && kind !== "directory" && kind !== "image" && f ? [{
+    } : null,
+    [FILE_EDIT]: canWrite && kind !== "directory" && kind !== "image" && f ? {
       key: "edit",
-      node: <IconButton icon="pencil" label={problem ?? t("files-editor.edit")} onClick={() => setEditing(true)} disabled={problem !== null || doc.changed} />,
-      menu: [{ key: "edit", label: t("files-editor.edit"), detail: problem ?? undefined, icon: "pencil" as const, disabled: problem !== null || doc.changed, onSelect: () => setEditing(true) }],
-    }] : []),
-    ...(matchedReview ? [{
+      node: (
+        <span data-ui-placement={FILE_EDIT} className="inline-flex shrink-0 items-center">
+          {/* ui-placement-ok: projected file edit action */}
+          <IconButton icon="pencil" label={problem ?? t("files-editor.edit")} onClick={() => setEditing(true)} disabled={problem !== null || doc.changed} />
+        </span>
+      ),
+      menu: [
+        // ui-placement-ok: overflow row for the projected file edit action
+        { key: "edit", label: t("files-editor.edit"), detail: problem ?? undefined, icon: "pencil" as const, disabled: problem !== null || doc.changed, onSelect: () => setEditing(true) },
+      ],
+    } : null,
+    [FILE_REVIEW_COMMENTS]: matchedReview ? {
       key: "review-comments",
       node: (
-        <Button
-          size="sm"
-          tone={matchedUnread > 0 ? "primary" : "secondary"}
-          icon="chat"
-          onClick={() => setReviewDialog({ mode: "manage", reviewId: matchedReview.id })}
-        >
-          {t("review-sharing.file_comments_action", { count: matchedReview.comment_count })}
-        </Button>
+        <span data-ui-placement={FILE_REVIEW_COMMENTS} className="inline-flex shrink-0 items-center">
+          {/* ui-placement-ok: projected review comments action */}
+          <Button
+            size="sm"
+            tone={matchedUnread > 0 ? "primary" : "secondary"}
+            icon="chat"
+            onClick={() => setReviewDialog({ mode: "manage", reviewId: matchedReview.id })}
+          >
+            {t("review-sharing.file_comments_action", { count: matchedReview.comment_count })}
+          </Button>
+        </span>
       ),
-      menu: [{ key: "review-comments", label: t("review-sharing.file_comments_action", { count: matchedReview.comment_count }), icon: "chat" as const, onSelect: () => setReviewDialog({ mode: "manage", reviewId: matchedReview.id }) }],
-    }] : []),
-    ...(canPublishReview ? [{
+      menu: [
+        // ui-placement-ok: overflow row for the projected review comments action
+        { key: "review-comments", label: t("review-sharing.file_comments_action", { count: matchedReview.comment_count }), icon: "chat" as const, onSelect: () => setReviewDialog({ mode: "manage", reviewId: matchedReview.id }) },
+      ],
+    } : null,
+    [FILE_PUBLISH_REVIEW]: canPublishReview ? {
       key: "publish-review",
-      node: <IconButton icon="external" label={t("review-sharing.action")} onClick={() => setReviewDialog({ mode: "publish" })} />,
-      menu: [{ key: "publish-review", label: t("review-sharing.action"), icon: "external" as const, onSelect: () => setReviewDialog({ mode: "publish" }) }],
-    }] : []),
+      node: (
+        <span data-ui-placement={FILE_PUBLISH_REVIEW} className="inline-flex shrink-0 items-center">
+          {/* ui-placement-ok: projected publish-review action */}
+          <IconButton icon="external" label={t("review-sharing.action")} onClick={() => setReviewDialog({ mode: "publish" })} />
+        </span>
+      ),
+      menu: [
+        // ui-placement-ok: overflow row for the projected publish-review action
+        { key: "publish-review", label: t("review-sharing.action"), icon: "external" as const, onSelect: () => setReviewDialog({ mode: "publish" }) },
+      ],
+    } : null,
+    [FILE_PREVIEW_RELOAD]: f ? {
+      key: "preview-reload",
+      node: (
+        <span data-ui-placement={FILE_PREVIEW_RELOAD} className="inline-flex shrink-0 items-center">
+          {/* ui-placement-ok: projected preview reload action */}
+          <IconButton icon="retry" label={t("session-files-fileview.reload")} onClick={doc.reload} />
+        </span>
+      ),
+      menu: [
+        // ui-placement-ok: overflow row for the projected preview reload action
+        { key: "preview-reload", label: t("session-files-fileview.reload"), icon: "retry" as const, onSelect: doc.reload },
+      ],
+    } : null,
+    [FILE_PREVIEW_HISTORY]: onShowHistory && f ? {
+      key: "preview-history",
+      node: (
+        <span data-ui-placement={FILE_PREVIEW_HISTORY} className="inline-flex shrink-0 items-center">
+          {/* ui-placement-ok: projected file history action */}
+          <IconButton icon="history" label={t("session-files-fileview.file_history")} onClick={onShowHistory} />
+        </span>
+      ),
+      menu: [
+        // ui-placement-ok: overflow row for the projected file history action
+        { key: "preview-history", label: t("session-files-fileview.file_history"), icon: "history" as const, onSelect: onShowHistory },
+      ],
+    } : null,
+  };
+  const pinnedGoverned: HeaderAction[] = toolbarPlacement.pinned
+    .map((id) => governedActions[id])
+    .filter((item): item is HeaderAction => item !== null);
+  const moreGoverned: MenuItem[] = toolbarPlacement.more.flatMap((id) => governedActions[id]?.menu ?? []);
+  // the buttons fold into ⋯ from the end as the panel narrows, the switch last (ui/HeaderActions.tsx)
+  const items: HeaderAction[] = [
+    ...pinnedGoverned,
     ...(!readOnly && onShowInFolder && kind !== "directory" ? [{
       key: "folder",
-      node: <IconButton icon="folder" label={t("files-nav.show_in_files")} onClick={() => onShowInFolder(f?.path || path)} />,
-      menu: [{ key: "folder", label: t("files-nav.show_in_files"), icon: "folder" as const, onSelect: () => onShowInFolder(f?.path || path) }],
+      node:
+        // ui-placement-ok: reveals the current preview in the file browser
+        <IconButton icon="folder" label={t("files-nav.show_in_files")} onClick={() => onShowInFolder(f?.path || path)} />,
+      menu: [
+        // ui-placement-ok: preserves the file browser route in narrow headers
+        { key: "folder", label: t("files-nav.show_in_files"), icon: "folder" as const, onSelect: () => onShowInFolder(f?.path || path) },
+      ],
     }] : []),
     {
       key: "copy",
-      node: <IconButton icon="copy" label={t("session-files-fileview.copy_path")} onClick={() => copyText(f?.path || path)} />,
-      menu: [{ key: "copy", label: t("session-files-fileview.copy_path"), icon: "copy", onSelect: () => copyText(f?.path || path) }],
+      node:
+        // ui-placement-ok: copies the current file path
+        <IconButton icon="copy" label={t("session-files-fileview.copy_path")} onClick={() => copyText(f?.path || path)} />,
+      menu: [
+        // ui-placement-ok: keeps path copying reachable in narrow headers
+        { key: "copy", label: t("session-files-fileview.copy_path"), icon: "copy", onSelect: () => copyText(f?.path || path) },
+      ],
     },
     ...(kind !== "directory" ? [{
       key: "download",
-      node: <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={!f || saving || doc.changed} />,
-      menu: [{ key: "download", label: downloadLabel, icon: "arrowDown" as const, disabled: !f || saving || doc.changed, onSelect: () => void download() }],
+      node:
+        // ui-placement-ok: downloads the current file from the preview
+        <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={!f || saving || doc.changed} />,
+      menu: [
+        // ui-placement-ok: keeps file download reachable in narrow headers
+        { key: "download", label: downloadLabel, icon: "arrowDown" as const, disabled: !f || saving || doc.changed, onSelect: () => void download() },
+      ],
     }] : []),
   ];
-  const actions = <HeaderActions items={items} label={t("session-files-fileview.more_actions")} />;
+  const actions = <HeaderActions items={items} menu={moreGoverned} label={t("session-files-fileview.more_actions")} />;
 
   let body: React.ReactNode;
   if (doc.changed) {
     body = <Empty icon="info" title={t("session-files-fileview.file_changed")} detail={t("session-files-fileview.file_changed_detail")}
-      action={<Button icon="retry" onClick={doc.reload}>{t("session-files-fileview.reload")}</Button>} />;
+      action={
+        // ui-placement-ok: reloads after the previewed file changes on disk
+        <Button icon="retry" onClick={doc.reload}>{t("session-files-fileview.reload")}</Button>} />;
   } else if (doc.missing && onMissing) {
     body = null; // the caller shows something else
   } else if (doc.missing) {
@@ -448,6 +582,7 @@ export function FileView({
         title={t("session-files-fileview.open_failed")}
         detail={doc.error}
         action={
+          // ui-placement-ok: retries the failed file preview
           <Button icon="retry" onClick={doc.reload}>
             {t("session-files-fileview.retry")}
           </Button>
@@ -494,6 +629,7 @@ export function FileView({
         title={t("session-files-fileview.no_preview")}
         detail={`${f.mime || t("session-files-fileview.binary_file")} · ${bytes(f.size)}`}
         action={
+          // ui-placement-ok: downloads a file with no inline preview
           <Button icon="arrowDown" onClick={download} busy={saving}>
             {t("session-files-fileview.download")}
           </Button>
@@ -547,14 +683,23 @@ export function FileView({
     );
   }
 
+  const headerTitleButton: PanelHeaderTitleButton | undefined = titleTrigger
+    ? {
+        ...titleTrigger,
+        label: t("files-tree.switchFileHint", { name }),
+        title: t("files-tree.switchFile"),
+        testId: "file-header-tree-trigger",
+      }
+    : undefined;
+
   return (
     <>
       {onBack ? (
-        <BackHeader title={name} subtitle={where} leading={leading} actions={actions} onBack={onBack} onClose={onClose} />
+        <BackHeader title={name} subtitle={where} leading={leading} titleButton={headerTitleButton} actions={actions} onBack={onBack} onClose={onClose} />
       ) : (
-        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : isArchive ? "archive" : "read"} title={name} subtitle={where} leading={leading} actions={actions} onClose={onClose} />
+        <PanelHeader icon={kind === "directory" ? "folder" : kind === "image" ? "image" : isArchive ? "archive" : "read"} title={name} subtitle={where} leading={leading} titleButton={headerTitleButton} actions={actions} onClose={onClose} />
       )}
-      <div className="flex min-h-0 flex-1 flex-col" key={path}>
+      <div className="flex min-h-0 flex-1 flex-col" key={fileScope}>
         {kind === "markdown" && matchedReview && matchedReview.comment_count > 0 && (
           <div className="mx-auto w-full max-w-[760px] px-5 pt-4 sm:px-7 shrink-0">
             <FileExternalReviewsBanner
@@ -565,6 +710,7 @@ export function FileView({
         )}
         {doc.pageError && !doc.changed && (kind !== "sheet" || mode === "source") && <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 text-xs text-ink-2">
           <span className="min-w-0 flex-1">{t("session-files-fileview.more_failed", { error: doc.pageError })}</span>
+          {/* ui-placement-ok: retries loading the next part of the file */}
           <Button icon="retry" busy={doc.loadingMore} onClick={() => { if (wantAll) void all(cap).catch(() => {}); else void doc.more(); }}>{t("session-files-fileview.retry")}</Button>
         </div>}
         {markdown && f && kind !== "markdown" && <MarkdownJumpNotice />}
@@ -648,22 +794,70 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
   const width = useMemo(() => lines.reduce((m, l) => Math.max(m, l.length > MAX_LINE ? MAX_LINE + 1 : columns(l)), 0), [lines]);
   const digits = String(Math.max(lines.length, 9)).length;
   const scroller = useRef<HTMLDivElement>(null);
-  const [start, end] = useWindow(scroller, lines.length, LH, PAD);
+  const [wrapped, setWrapped] = useStoredFlag(CODE_WRAP_KEY, false);
+  const wrappedWindowed = wrapped && lines.length > WRAP_DIRECT_LIMIT;
+  const fixedWin = useWindow(scroller, wrapped ? 0 : lines.length, LH, PAD);
+  const {
+    start: wrappedStart,
+    end: wrappedEnd,
+    topSpace: wrappedTop,
+    bottomSpace: wrappedBottom,
+    offsets: wrappedOffsets,
+    focusLine: focusWrappedLine,
+  } = useWrappedWindow(scroller, lines, {
+    enabled: wrappedWindowed,
+    digits,
+    lineHeight: LH,
+    pad: PAD,
+    maxLine: MAX_LINE,
+  });
+  const start = wrapped ? (wrappedWindowed ? wrappedStart : 0) : fixedWin[0];
+  const end = wrapped ? (wrappedWindowed ? wrappedEnd : lines.length) : fixedWin[1];
+  const topSpace = wrapped ? (wrappedWindowed ? wrappedTop : 0) : start * LH;
+  const bottomSpace = wrapped ? (wrappedWindowed ? wrappedBottom : 0) : (lines.length - end) * LH;
   if (lang) extendStates(lines, lang, states, end);
 
+  const pendingJump = useRef<{ line: number; align: "top" | "third"; smooth?: boolean } | null>(null);
+  const jumpTo = useCallback(
+    (targetLine: number, align: "top" | "third", smooth?: boolean) => {
+      const el = scroller.current;
+      if (!el || lines.length === 0) return;
+      const clamped = Math.max(1, Math.min(lines.length, targetLine));
+      const exact = scrollToCodeLine(el, clamped, {
+        wrapped,
+        pad: PAD,
+        lineHeight: LH,
+        align,
+        smooth,
+        offsets: wrappedOffsets,
+      });
+      if (exact) {
+        pendingJump.current = null;
+      } else {
+        pendingJump.current = { line: clamped, align, smooth };
+        focusWrappedLine(clamped);
+      }
+    },
+    [lines.length, wrapped, wrappedOffsets, focusWrappedLine],
+  );
+
   // Open at a line: read on until it is there, then put it a third of the way down and mark it.
-  const placed = useRef(false);
+  const placed = useRef<number | null>(null);
   const { more, next, loadingMore, pageError } = doc;
   useEffect(() => {
-    if (!line || placed.current) return;
+    if (!line) {
+      placed.current = null;
+      return;
+    }
+    if (placed.current === line) return;
     if (line > lines.length && next > 0 && !loadingMore && !pageError) void more();
   }, [line, lines.length, next, loadingMore, pageError, more]);
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!line || placed.current || !el || line > lines.length) return;
-    placed.current = true;
-    el.scrollTop = Math.max(0, PAD + (line - 1) * LH - el.clientHeight / 3);
-  }, [line, lines.length]);
+    if (!line || placed.current === line || !el || line > lines.length) return;
+    placed.current = line;
+    jumpTo(line, "third");
+  }, [line, lines.length, jumpTo]);
 
   // Opened without a line: back where it was last scrolled (its first line on screen), read on until that is there.
   const back = useRef(line || !keep ? 0 : (keptSpot(keep.mid, keep.path, keep.view)?.line ?? 0));
@@ -675,9 +869,50 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
     const want = back.current;
     if (!want || !el || (want > lines.length && next > 0 && !pageError)) return;
     back.current = 0;
-    el.scrollTop = PAD + (Math.min(want, lines.length) - 1) * LH;
-  }, [lines.length, next, pageError]);
-  useKeepScroll(scroller, keep, (el) => ({ line: Math.floor(Math.max(0, el.scrollTop - PAD) / LH) + 1 }), lines.length > 0);
+    jumpTo(Math.min(want, lines.length), "top");
+  }, [lines.length, next, pageError, jumpTo]);
+
+  // Refine pending jumps (after toggling wrap, or once a large wrapped file's window mounts the target row).
+  useLayoutEffect(() => {
+    const pending = pendingJump.current;
+    const el = scroller.current;
+    if (!pending || !el || lines.length === 0) return;
+    const clamped = Math.max(1, Math.min(lines.length, pending.line));
+    const exact = scrollToCodeLine(el, clamped, {
+      wrapped,
+      pad: PAD,
+      lineHeight: LH,
+      align: pending.align,
+      smooth: pending.smooth,
+      offsets: wrappedOffsets,
+    });
+    if (exact) {
+      pendingJump.current = null;
+      if (!wrapped) el.dispatchEvent(new Event("scroll"));
+    } else if (wrappedWindowed) {
+      focusWrappedLine(clamped);
+    }
+  }, [wrapped, wrappedWindowed, start, end, lines.length, wrappedOffsets, focusWrappedLine]);
+
+  useKeepScroll(
+    scroller,
+    keep,
+    (el) => ({ line: wrapped ? firstVisibleCodeLine(el, PAD, LH) : Math.floor(Math.max(0, el.scrollTop - PAD) / LH) + 1 }),
+    lines.length > 0,
+  );
+
+  const toggleWrap = () => {
+    const el = scroller.current;
+    if (el && el.scrollTop > 0 && lines.length > 0) {
+      const currentLine = wrapped
+        ? firstVisibleCodeLine(el, PAD, LH)
+        : Math.floor(Math.max(0, el.scrollTop - PAD) / LH) + 1;
+      pendingJump.current = { line: Math.max(1, Math.min(lines.length, currentLine)), align: "top" };
+    } else {
+      pendingJump.current = null;
+    }
+    setWrapped((w) => !w);
+  };
 
   // comments on lines (LineComment.tsx): the + in the gutter, the box under the code, the cards' numbers beside their lines
   const key = where.readOnly ? null : commentKey(where.mid, where.sid);
@@ -702,6 +937,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
         text={shown}
         tokens={tokens}
         cut={cut}
+        wrapped={wrapped}
         mark={line !== undefined && n >= line && n <= (lineTo ?? line)}
         picked={Boolean(picked && n >= picked.from && n <= picked.to)}
         gutter={key ? { pick, marked: marked.get(n) } : undefined}
@@ -711,7 +947,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
 
   return (
     <>
-      <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-line px-3 py-1.5 text-[11.5px] text-ink-3">
+      <div className="flex min-h-8 shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-line px-3 py-1 text-[11.5px] text-ink-3">
         <span className="whitespace-nowrap tabular-nums">{t("session-files-fileview.lines", { count: lines.length, n: formatNumber(lines.length) })}</span>
         <span>·</span>
         <span className="whitespace-nowrap">{bytes(file.size)}</span>
@@ -726,15 +962,44 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
             {n}
           </span>
         ))}
+        {/* ui-placement-ok: toggles wrapping within the current code preview */}
+        <button
+          type="button"
+          aria-label={t("ui-markdown.toggle_wrap")}
+          title={t("ui-markdown.toggle_wrap")}
+          aria-pressed={wrapped}
+          data-code-wrap
+          onClick={toggleWrap}
+          className={cx(
+            "touch-hit ml-auto inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 text-submeta transition-colors duration-150",
+            wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink",
+          )}
+        >
+          <Icon name="wrap" size={12.5} />
+          {t("ui-markdown.wrap")}
+        </button>
       </div>
       {lines.length === 0 ? (
         <Empty icon="read" title={t("session-files-fileview.empty_file")} />
       ) : (
-        <div ref={scroller} className="min-h-0 flex-1 overflow-auto bg-inset font-mono text-[12px]" style={{ lineHeight: `${LH}px` }} data-testid="file-code">
-          <div style={{ minWidth: `calc(${digits}ch + ${width}ch + 25px + 36px)`, paddingTop: PAD, paddingBottom: PAD }}>
-            <div style={{ height: start * LH }} />
+        <div
+          ref={scroller}
+          className="min-h-0 flex-1 overflow-auto bg-inset font-mono text-[12px]"
+          style={{ lineHeight: `${LH}px` }}
+          data-testid="file-code"
+          data-wrap={wrapped ? "true" : undefined}
+        >
+          <div
+            className={wrapped ? "w-full min-w-0" : undefined}
+            style={
+              wrapped
+                ? { paddingTop: PAD, paddingBottom: PAD }
+                : { minWidth: `calc(${digits}ch + ${width}ch + 25px + 36px)`, paddingTop: PAD, paddingBottom: PAD }
+            }
+          >
+            {topSpace > 0 && <div style={{ height: topSpace }} />}
             {rows}
-            <div style={{ height: (lines.length - end) * LH }} />
+            {bottomSpace > 0 && <div style={{ height: bottomSpace }} />}
             {doc.next > 0 && <MoreButton doc={doc} file={file} />}
           </div>
         </div>
@@ -749,8 +1014,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
             pick.anchor
               ? undefined
               : () => {
-                  const el = scroller.current;
-                  if (el && pick.range) el.scrollTo({ top: Math.max(0, PAD + (pick.range.from - 1) * LH - el.clientHeight / 3), behavior: scrollBehavior() });
+                  if (pick.range) jumpTo(pick.range.from, "third", true);
                 }
           }
           onCancel={pick.clear}
@@ -768,7 +1032,7 @@ function CodeView({ doc, file, text, line, lineTo, note, where, source, keep }: 
 
 const NO_PICK: LinePick = { range: null, anchor: null, bounds: null, sweeping: null, down: () => {}, enter: () => {}, clear: () => {} };
 
-function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: number; digits: number; text: string; tokens: Token[]; cut: boolean; mark: boolean; picked: boolean; gutter?: { pick: LinePick; marked?: number } }) {
+function CodeRow({ n, digits, text, tokens, cut, wrapped, mark, picked, gutter }: { n: number; digits: number; text: string; tokens: Token[]; cut: boolean; wrapped: boolean; mark: boolean; picked: boolean; gutter?: { pick: LinePick; marked?: number } }) {
   const parts: React.ReactNode[] = [];
   let at = 0;
   for (const t of tokens) {
@@ -782,7 +1046,11 @@ function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: nu
   }
   if (at < text.length) parts.push(text.slice(at));
   return (
-    <div className={cx("group/row flex", (mark || picked) && "bg-accent-tint")} style={{ height: LH }} data-line={n}>
+    <div
+      className={cx("group/row flex", wrapped && "w-full min-w-0", (mark || picked) && "bg-accent-tint")}
+      style={wrapped ? { minHeight: LH } : { height: LH }}
+      data-line={n}
+    >
       <GutterNumber
         n={n}
         pick={gutter?.pick ?? NO_PICK}
@@ -791,7 +1059,10 @@ function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: nu
         className={cx("sticky left-0 shrink-0 border-r border-line pr-3 pl-3 text-right tabular-nums select-none", mark || picked ? "font-semibold text-accent-ink" : "bg-inset text-ink-3")}
         style={{ width: `calc(${digits}ch + 25px)`, ...(mark || picked ? { background: "linear-gradient(var(--accent-tint), var(--accent-tint)), var(--inset)" } : {}) }}
       />
-      <span data-file-code-text className="pr-6 pl-3 whitespace-pre text-ink">
+      <span
+        data-file-code-text
+        className={wrapped ? "min-w-0 flex-1 pr-4 pl-3 whitespace-pre-wrap break-words text-ink" : "pr-6 pl-3 whitespace-pre text-ink"}
+      >
         {parts}
         {cut && <span data-file-truncation-marker className="text-ink-3 select-none">{t("session-files-fileview.line_cut", { max: MAX_LINE })}</span>}
       </span>
@@ -802,6 +1073,7 @@ function CodeRow({ n, digits, text, tokens, cut, mark, picked, gutter }: { n: nu
 function MoreButton({ doc, file }: { doc: FileDoc; file: FileContent }) {
   return (
     <div className="sticky left-0 flex w-full max-w-[100vw] items-center gap-3 px-3 pt-3 pb-2 font-sans">
+      {/* ui-placement-ok: reads more of the current file */}
       <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>
         {t("session-files-fileview.load_more")}
       </Button>
@@ -854,7 +1126,7 @@ function blockAt(el: HTMLElement): Spot | undefined {
 }
 
 function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
-  doc: FileDoc; file: FileContent; mid: string; onOpenPath: (p: string) => void; comment?: FileCommentTarget; jump?: MarkdownAnchor; keep?: KeepAt;
+  doc: FileDoc; file: FileContent; mid: string; onOpenPath: (p: string, line?: number) => void; comment?: FileCommentTarget; jump?: MarkdownAnchor; keep?: KeepAt;
 }) {
   const chunks = useMemo(() => markdownChunks(simplifyHTML(doc.text)), [doc.text]);
   const box = useRef<HTMLDivElement>(null);
@@ -916,7 +1188,11 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
   const base = dirName(file.path);
   const openFile = useCallback((ref: string) => {
     const path = resolveRef(base, ref);
-    if (path) onOpenPath(path);
+    if (path) {
+      const line = linkLine(ref);
+      if (line) onOpenPath(path, line);
+      else onOpenPath(path);
+    }
   }, [base, onOpenPath]);
 
   // Relative images point at the machine, not at this page: swap them for the bytes read from there before paint.
@@ -928,9 +1204,11 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
       img.dataset.machine = p;
       img.removeAttribute("src");
       img.title = p;
-      void machineImage(mid, p).then((url) => {
-        if (url && img.dataset.machine === p) img.src = url;
-      });
+      void machineImage(mid, p)
+        .then((url) => (url ? signURL(url).catch(() => null) : null))
+        .then((url) => {
+          if (url && img.dataset.machine === p) img.src = url;
+        });
     }
   }, [chunks, mid, base]);
 
@@ -959,6 +1237,7 @@ function MarkdownView({ doc, file, mid, onOpenPath, comment, jump, keep }: {
             </div>
             {doc.next > 0 && (
               <div className="flex items-center gap-3 pt-2">
+                {/* ui-placement-ok: loads the next part of the Markdown preview */}
                 <Button icon="arrowDown" onClick={() => void doc.more()} busy={doc.loadingMore}>
                   {t("session-files-fileview.load_more")}
                 </Button>
@@ -986,6 +1265,7 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
   const [big, setBig] = useState(false);
   const [stage, setStage] = useState<"original" | "fallback" | "failed">("original");
   const src = stage === "fallback" && fallback ? fallback : original;
+  const signedSrc = useSignedURL(src);
   const failed = () => setStage((s) => (s === "original" && fallback ? "fallback" : "failed"));
   const canvas = useRef<HTMLDivElement>(null);
   const picture = useRef<HTMLImageElement>(null);
@@ -1019,6 +1299,7 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
         style={{ backgroundImage: "conic-gradient(var(--field) 25%, var(--inset) 0 50%, var(--field) 0 75%, var(--inset) 0)", backgroundSize: "20px 20px" }}
         {...pinch.handlers}
       >
+        {/* ui-placement-ok: opens the currently previewed image at full size */}
         <button
           type="button"
           // zoomed, a click ends a drag; at fit it opens the full-screen viewer as before
@@ -1026,16 +1307,18 @@ export function ImageView({ file, src: original, fallback }: { file: FileContent
           aria-label={t("session-files-fileview.view_large")}
           className={cx("max-h-full max-w-full", pinch.zoomed ? (pinch.dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in")}
         >
-          <img
-            ref={picture}
-            src={src}
-            alt={file.name}
-            draggable={false}
-            onLoad={(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
-            onError={failed}
-            className="block max-h-full max-w-full origin-top-left shadow-hairline"
-            style={{ ...(dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" as const } : {}), transform: viewTransform(pinch.view) }}
-          />
+          {(!isHubApiURL(src) || signedSrc) && (
+            <img
+              ref={picture}
+              src={signedSrc}
+              alt={file.name}
+              draggable={false}
+              onLoad={(e) => setDims([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
+              onError={failed}
+              className="block max-h-full max-w-full origin-top-left shadow-hairline"
+              style={{ ...(dims && scale > 1 ? { width: dims[0] * scale, imageRendering: "pixelated" as const } : {}), transform: viewTransform(pinch.view) }}
+            />
+          )}
         </button>
       </div>
       {big && <ImageViewer images={[viewerImage(file, src, stage === "fallback")]} start={0} onClose={() => setBig(false)} />}
@@ -1063,7 +1346,7 @@ function MediaView({ mid, cwd, file, kind }: { mid: string; cwd?: string; file: 
         <span>·</span>
         <span>{file.mime}</span>
       </div>
-      <div className={cx("flex min-h-0 flex-1 items-center justify-center overflow-auto p-6", kind === "video" ? "bg-black/90" : "bg-inset")}>
+      <div className={cx("flex min-h-0 flex-1 items-center justify-center overflow-auto p-6", kind === "video" ? "selection-inverted bg-black/90" : "bg-inset")}>
         {kind === "video" ? <MediaPlayer mid={mid} path={file.path} cwd={cwd} kind="video" className="max-h-full max-w-full" /> : (
           <div className="flex w-full max-w-[560px] flex-col items-center gap-4 rounded-[16px] bg-surface p-6 shadow-hairline">
             <span className="flex size-16 items-center justify-center rounded-full bg-accent-tint text-accent-ink">
@@ -1080,16 +1363,18 @@ function MediaView({ mid, cwd, file, kind }: { mid: string; cwd?: string; file: 
 
 /** A PDF in the browser's own viewer: straight from file/download (it reads by Range), or a blob of the old base64. */
 function PdfView({ file, src }: { file: FileContent; src: string }) {
-  const [url, setUrl] = useState(src);
+  const signedSrc = useSignedURL(src || undefined);
+  const [blobUrl, setBlobUrl] = useState("");
   useEffect(() => {
     if (src) {
-      setUrl(src);
+      setBlobUrl("");
       return;
     }
     const u = URL.createObjectURL(new Blob([base64Bytes(file.data ?? "")], { type: "application/pdf" }));
-    setUrl(u);
+    setBlobUrl(u);
     return () => URL.revokeObjectURL(u);
   }, [file, src]);
+  const url = src ? signedSrc : blobUrl;
   return url ? <iframe src={url} title={file.name} className="min-h-0 w-full flex-1 border-0 bg-inset" /> : null;
 }
 
@@ -1102,6 +1387,7 @@ function FolderList({ file, onOpen }: { file: FileContent; onOpen: (p: string) =
         const dir = e.endsWith("/");
         const n = e.replace(/\/$/, "");
         return (
+          // ui-placement-ok: navigates to an entry within the previewed directory
           <button
             key={e}
             type="button"

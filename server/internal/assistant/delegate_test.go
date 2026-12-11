@@ -165,14 +165,14 @@ func TestDelegateModel(t *testing.T) {
 			t.Fatalf("%s: settings show %+v %v", tc.triage, p, err)
 		}
 		// "Inherited From" says what it runs on: the triage's connection, and the model actually on it.
-		if want := "跟「信息筛选」同一个接入（hub 分拣 API），模型 " + tc.want; p.InheritedFrom != want {
+		if want := "跟「信息筛选」同一个接入（Persona 服务器分拣 API），模型 " + tc.want; p.InheritedFrom != want {
 			t.Fatalf("%s: inherited from %q, want %q", tc.triage, p.InheritedFrom, want)
 		}
 		setModel(t, s, "agent.delegate", ModelBinding{Model: "claude-sonnet-5-5"})
 		if b, _ := s.models().ResolveModel(ctx, "agent.delegate"); b.Model != "claude-sonnet-5-5" {
 			t.Fatalf("the user's pick: %+v", b)
 		}
-		if p, _ := s.models().ModelPurpose(ctx, "agent.delegate", s.models().ModelProviders(ctx)); p.InheritedFrom != "跟「信息筛选」同一个接入（hub 分拣 API）" {
+		if p, _ := s.models().ModelPurpose(ctx, "agent.delegate", s.models().ModelProviders(ctx)); p.InheritedFrom != "跟「信息筛选」同一个接入（Persona 服务器分拣 API）" {
 			t.Fatalf("%s: a model of the user's: inherited from %q", tc.triage, p.InheritedFrom)
 		}
 		setModel(t, s, "agent.delegate", ModelBinding{Provider: "launcher.claude", Model: "claude-sonnet-5-5"})
@@ -422,6 +422,9 @@ func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
 			func() proto.Interaction { ix := baseAsk("Which shard?"); ix.DecisionClass = "future_class"; return ix }(),
 			{ID: "ix_web_pub", MachineID: "box", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: assistantwire.ArtifactToolName,
 				Questions: []proto.Question{{Question: "Publish page?", Options: []proto.QuestionOption{{Label: "Publish"}}}}},
+			{ID: "artstate_pub_1", MachineID: "box", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: assistantwire.ArtifactToolName,
+				OutwardWrite: true, ToolInput: json.RawMessage(`{"kind":"state_write","pending_id":"st_1","artifact_id":"art_1","op":"set","scope":"public-read","key":"status"}`),
+				Questions: []proto.Question{{Question: "Update public page data?", Options: []proto.QuestionOption{{Label: "Update public data"}, {Label: "Don't change"}}}}},
 		} {
 			before := len(f.delegateAsked)
 			res, err := s.Delegate(context.Background(), DelegateParams{Interaction: ix})

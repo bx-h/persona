@@ -246,8 +246,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			if argv, err = n.codexReadonlyArgs(launcher, argv, mode); err != nil {
 				return nil, err
 			}
-		} else if kind != "claude" {
-			// This launcher path has no verified read-only argument mapping.
+		} else if kind != "claude" && !(mode == proto.ModePlan && resume == "" && workAgentKind(launcher, kind) == cursorAgent) {
+			// This launcher path has no verified read-only argument mapping. A new Cursor start has one: --mode plan
+			// (cursorModeFlags).
 			return nil, readonlyStartUnsupported()
 		}
 	}
@@ -269,7 +270,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	resumeWithTranscript := false
 	if resume != "" {
-		if a, ok := n.agent(resume); ok {
+		if a, ok := n.agent(resume); ok && !(a.Agent == "claude" && n.paneProcessStopped(ctx, resume, a.PaneID)) {
 			if codexModeIsReadOnly(mode) && a.Agent == "codex" {
 				return nil, readonlyStartUnsupported() // A live thread without a local rollout cannot acquire CLI flags either.
 			}
@@ -446,7 +447,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	// (agentAllowedToolsWith): the file this command passes with --mcp-config then registers exactly the
 	// namespace set the permission list names — one persona namespace after persona_contracts_v1 is announced,
 	// both persona and compat.MCPServer for an old or not-yet-negotiated hub. Only mcp.json is rewritten here; the reusable
-	// settings/hooks/plugin files stay owned by node startup and doctor (ST3a).
+	// settings/hooks/plugin files stay owned by node startup and doctor.
 	if err := n.writeAgentMCPConfig(); err != nil {
 		return nil, err
 	}
@@ -454,8 +455,12 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resumeWithTranscript {
 		args = "--resume " + id
 	}
-	planThen := planThenOf(mode, execution.PlanThen)
-	line := n.claudeCommandLine(lineSpec, args+modeFlags(mode, effort)+planThenFlags(mode, planThen), localShellQuote)
+	effectiveMode := mode
+	if resume == "" && effectiveMode == "" {
+		effectiveMode = n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
+	}
+	planThen := planThenOf(effectiveMode, execution.PlanThen)
+	line := n.claudeCommandLine(lineSpec, args+modeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
@@ -481,6 +486,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		// The mode Persona started it in, for herdr's restore after a node restart (backfillMode, #18250). A start without
 		// one records none: it resumes in its profile's default, as it started.
 		st.AppMode, st.AppModeExplicit = mode, true
+	} else if effectiveMode != "" {
+		st.AppMode = effectiveMode
 	}
 	if prev, ok := n.state.get(id); ok && resume != "" {
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
@@ -499,7 +506,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		st.EngineHistory = legs
 	}
 	n.putAgentState(ctx, launch, id, st)
-	n.noteModes(id, mode, effort) // shown before the first prompt writes them down
+	n.noteModes(id, effectiveMode, effort) // shown before the first prompt writes them down
 	// The fresh shell at rest first: a question its startup files ask would eat the typed line's head (#2570).
 	if err := n.settleShell(ctx, pane); err != nil {
 		return nil, n.startTabFailed(ctx, launch, created, ws, id, err)
@@ -962,6 +969,19 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	confirmGone := func() error {
 		paneGone = true
 		return n.confirmHerdrPaneGone(ctx, id, a.PaneID)
+	}
+	if before != nil {
+		if err := before(); err != nil {
+			return err
+		}
+	}
+	if ref.Kind == host.Herdr {
+		if err := n.saveFinishedTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id); err != nil {
+			if herdr.IsPaneNotFound(err) {
+				return confirmGone()
+			}
+			return err
+		}
 	}
 	if before != nil {
 		if err := before(); err != nil {

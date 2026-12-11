@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -21,11 +23,12 @@ import (
 
 // The assistant's tools on Persona's todos (#1683, docs/assistant/todos.md "The assistant's todo tools"): list, read,
 // create, change, complete, reopen and delete them, as the apps do through /api/v1/todos. Deleting a to-do is confirmed
-// on the phone every time, and reopening a task or a to-do with Agents is confirmed too. Completing a to-do asks on the
-// phone only when it has a real side effect: crossing conversation/supervisor ownership or stopping/closing a live or
-// hanging linked Agent (tasks_close.go). Plain to-dos and same-session to-dos with no active Agents complete directly.
-// A health conversation still asks before anything leaves its space (confirmOutbound). Plain todos only: work for an
-// agent still goes through task_plan.
+// on the phone, and reopening a task or a to-do with Agents is confirmed too. Completing a to-do asks on the phone only
+// when it has a real side effect: crossing conversation/supervisor ownership or stopping/closing a live or hanging
+// linked Agent (tasks_close.go). Plain to-dos and same-session to-dos with no active Agents complete directly. A health
+// conversation still asks before anything leaves its space (confirmOutbound). In autonomous mode a trusted caller's
+// card with no privacy boundary or live work runs audited instead (autonomy/todo_gate.go). Plain todos only: work for
+// an agent still goes through task_plan.
 
 // The tools' descriptions and arguments are in prompts/mcp/todo (todo_list … todo_delete; tools.go lists them).
 
@@ -114,7 +117,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 	if err != nil {
 		return "", err
 	}
-	waitingKind, err := todoWaitingKind(a.WaitingKind)
+	waitingKind, err := tododir.WaitingKind(a.WaitingKind)
 	if err != nil {
 		return "", err
 	}
@@ -163,7 +166,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 		}
 		return q != "" && !strings.Contains(strings.ToLower(t.Title+"\n"+t.Notes), q)
 	})
-	sortTodosByDue(list, loc)
+	sortTodosByDue(list, loc, prioritizeOwnerRequestsOf(s.settings(ctx)))
 
 	if len(list) == 0 {
 		return "No to-dos match.", nil
@@ -216,6 +219,9 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		}
 	}
 	fmt.Fprintf(&b, "created %s, updated %s\n", t.CreatedAt.In(loc).Format(toolTimeLayout), t.UpdatedAt.In(loc).Format(toolTimeLayout))
+	if t.Audience != "" {
+		fmt.Fprintf(&b, "audience: %s\n", t.Audience)
+	}
 	if brief, ok := s.briefOfTodo(t.ID); ok {
 		fmt.Fprintf(&b, "scope_revision: %s\n", brief.scopeRevision().Format(time.RFC3339Nano))
 	}
@@ -452,10 +458,14 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
 			return todoNotAllowed(outcome, err)
 		}
-		return s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
+		id, err := s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
+		if t, ok := s.todoNow(id); err == nil && ok {
+			return tododir.AppendReceiptLink(id, t.Title, todoLink(s.webBase(ctx), id)), nil
+		}
+		return id, err
 	}
 
-	if err := checkToolRepositoryRows(a.RepositoryBindings, "repository_bindings."); err != nil {
+	if err := repository.CheckToolRows(a.RepositoryBindings, "repository_bindings."); err != nil {
 		return "", err
 	}
 	bindings, err := parseCreateBindings(a.RepositoryBindings)
@@ -473,6 +483,10 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		return "", errConcernMain
 	}
 	now, loc := time.Now(), s.location(ctx)
+	saved := func(t Todo, hint string) string {
+		base := todoLine(t, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, t.ID), tododir.UnknownArgs(args, a)) + hint
+		return tododir.AppendReceiptLink(base, t.Title, todoLink(s.webBase(ctx), t.ID))
+	}
 	var plan db.TodoEdit
 	if err := setToolDue(&plan, a.Due, now, loc); err != nil {
 		return "", err
@@ -501,29 +515,14 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 	} else if conv != "" {
 		plan.ConversationID = &conv
 	}
-	wk, err := todoWaitingKind(a.WaitingKind)
+	if plan.WaitingKind, plan.WaitingOn, err = tododir.WaitingPlan(a.WaitingKind, a.WaitingOn); err != nil {
+		return "", err
+	}
+	blockers, err := parseBlockedByPRURLs(a.BlockedByPR)
 	if err != nil {
 		return "", err
 	}
-	won := strings.TrimSpace(a.WaitingOn)
-	if err := db.ValidateTodoWaiting(wk, won); err != nil {
-		return "", err
-	}
-	if wk != "" {
-		plan.WaitingKind = &wk
-	}
-	if won != "" {
-		plan.WaitingOn = &won
-	}
-	cfg := s.settings(ctx)
-	var blockers todoBlockerBindings
-	if cfg.todosV2On() {
-		blockers, err = parseBlockedByPRURLs(a.BlockedByPR)
-		if err != nil {
-			return "", err
-		}
-	}
-	if cfg.todosV2On() && strings.TrimSpace(a.ItemType) != "" {
+	if strings.TrimSpace(a.ItemType) != "" {
 		it, err := todoItemType(a.ItemType)
 		if err != nil {
 			return "", err
@@ -551,14 +550,14 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		if err := checkTodoCreateRetry(ctx, s.listTodoBlockers, t, row, bindings, blockers); err != nil {
 			return "", err
 		}
-		return "Already there, not created again: " + todoLine(t, now, loc), nil
+		return "Already there, not created again: " + saved(t, ""), nil
 	}
 	leader, piece, replenishTurn := false, false, false
 	if kind == db.KindConcern {
 		if s.todoDB() == nil {
 			return "", fmt.Errorf("the concern could not be saved, nothing changed: %w", errConcernNoStore)
 		}
-		row.Origin = cfg.Main
+		row.Origin = s.settings(ctx).Main
 	} else {
 		if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_create", "", title, args); err != nil || !ok {
 			return todoNotAllowed(outcome, err)
@@ -574,15 +573,19 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 			row.Notes = appendAutopullReplenishMarker(row.Notes)
 		}
 	}
+	if !replenishTurn && s.verifiedOwnerRequestTurn(ctx, machine, self) {
+		row.OwnerRequested = true
+		row.OwnerPriorityOverride = row.Priority == db.PriorityLow
+	}
 	t, duplicate, err := s.insertToolTodo(ctx, row, plan, bindings, blockers)
 	if err != nil {
 		return "", fmt.Errorf("the to-do could not be saved, nothing changed: %w", err)
 	}
 	switch {
 	case duplicate:
-		return "Already there, not created again: " + todoLine(t, now, loc), nil
+		return "Already there, not created again: " + saved(t, ""), nil
 	case kind == db.KindConcern:
-		return "Concern recorded (it stays open until you report its outcome with concern_report): " + todoLine(t, now, loc), nil
+		return "Concern recorded (it stays open until you report its outcome with concern_report): " + saved(t, ""), nil
 	case leader:
 		t, err = s.assignNewDirectionTodo(ctx, t)
 		if err != nil {
@@ -592,12 +595,12 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 			s.recordAutopullReplenishTodoCreated(ctx, self, t.ID)
 		}
 		return "Created under your direction (you supervise it; to have an Agent do it, use task_plan with todo_id " + t.ID +
-			"): " + todoLine(t, now, loc) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
+			"): " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
 	case piece:
 		return "Created as a piece of " + t.PartOf + " (to have an Agent do it when its turn comes, use task_plan with todo_id " + t.ID +
-			"): " + todoLine(t, now, loc), nil
+			"): " + saved(t, ""), nil
 	default:
-		return "Created: " + todoLine(t, now, loc) + reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3)), nil
+		return "Created: " + saved(t, reuseHintText("todo_create", s.activeReuseHints(ctx, self, 3))), nil
 	}
 }
 
@@ -670,14 +673,13 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			}
 			return err
 		}},
-		{"waiting_kind", a.WaitingKind, func(v string) error {
-			wk, err := todoWaitingKind(v)
-			if err == nil {
-				e.WaitingKind = &wk
-			}
+		{"waiting_kind", a.WaitingKind, func(v string) error { wk, err := tododir.WaitingKind(v); e.WaitingKind = &wk; return err }},
+		{"waiting_on", a.WaitingOn, func(v string) error { won := strings.TrimSpace(v); e.WaitingOn = &won; return nil }},
+		{"item_type", a.ItemType, func(v string) error {
+			it, err := todoItemType(v)
+			e.ItemType = &it
 			return err
 		}},
-		{"waiting_on", a.WaitingOn, func(v string) error { won := strings.TrimSpace(v); e.WaitingOn = &won; return nil }},
 	} {
 		v, set, err := optionalText(f.raw, f.name)
 		if err == nil && set {
@@ -687,20 +689,6 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			return "", err
 		}
 		changed = changed || set
-	}
-	if s.settings(ctx).todosV2On() && a.ItemType != nil {
-		v, set, err := optionalText(a.ItemType, "item_type")
-		if err != nil {
-			return "", err
-		}
-		if set {
-			it, err := todoItemType(v)
-			if err != nil {
-				return "", err
-			}
-			e.ItemType = &it
-			changed = true
-		}
 	}
 	pieces, err := pieceArgs(a.PartOf, a.After)
 	if err != nil {
@@ -716,7 +704,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	e.PartOf, e.After = links.PartOf, links.After
 	changed = changed || !pieces.empty()
 	if !changed && !a.TransferSupervision && a.OutwardReply == nil {
-		return "", errors.New("nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, conversation_id, waiting_kind, waiting_on, part_of, after, transfer_supervision or outward_reply")
+		return "", errors.New(tododir.NotSaved(tododir.UnknownArgs(args, a)) + "nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, conversation_id, waiting_kind, waiting_on, part_of, after, transfer_supervision or outward_reply")
 	}
 	if err := validateTodoWaitingEdit(t.WaitingKind, t.WaitingOn, e); err != nil {
 		return "", err
@@ -729,6 +717,10 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "todo_update", "", t.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
+	}
+	if e.Priority != nil && t.OwnerRequested && tododir.PriorityDemoted(*e.Priority) && s.verifiedOwnerRequestTurn(ctx, machine, self) {
+		override := true
+		e.OwnerPriorityOverride = &override
 	}
 	out := t
 	if changed {
@@ -752,7 +744,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		}
 		out, _ = s.todoNow(t.ID)
 	}
-	receipt := "Updated: " + todoLine(out, now, loc)
+	receipt := "Updated: " + todoLine(out, now, loc) + tododir.SavedReceipt(s.savedStatus(ctx, out.ID), tododir.UnknownArgs(args, a))
 	if notMoved != "" {
 		receipt += "\n" + notMoved
 	}
@@ -819,12 +811,20 @@ func (s *Service) todoOwnershipNotes(ctx context.Context, t Todo, noLedgerAsked,
 }
 
 func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, args json.RawMessage) (string, error) {
+	complete := name == "todo_complete" || name == "task_complete"
+	if !complete {
+		req, err := taskapp.ParseReopenArgs(args)
+		if err != nil {
+			return "", err
+		}
+		if req.Resume() {
+			return s.reopenAndResumeTodo(ctx, machine, self, req)
+		}
+	}
 	t, err := s.toolTodoArg(args)
 	if err != nil {
 		return "", err
 	}
-	core := name == "task_complete" || name == "task_reopen"
-	complete := name == "todo_complete" || name == "task_complete"
 	now, loc := time.Now(), s.location(ctx)
 	if complete == (t.DoneAt != nil) {
 		return "Nothing to do, it already is: " + todoLine(t, now, loc), nil
@@ -833,13 +833,13 @@ func (s *Service) toolTodoDone(ctx context.Context, machine, self, name string, 
 		return "", fmt.Errorf("%s is a concern: it closes only when you report its outcome to the user with concern_report", t.ID)
 	}
 	approvalTool := "todo_reopen"
-	needsConfirm := todoHasWork(t, core || s.settings(ctx).todosV2On())
+	needsConfirm := todoHasWork(t)
 	if complete {
 		approvalTool = "todo_complete"
 		if err := s.taskCloseActivityError(ctx, t, now); err != nil {
 			return "", s.taskCloseToolError(ctx, err, taskCloseGuideComplete)
 		}
-		needsConfirm = s.todoCompleteNeedsConfirm(ctx, t, self) || (core && externalRunActive(t.ExternalRun))
+		needsConfirm = s.todoCompleteNeedsConfirm(ctx, t, self)
 	}
 	if needsConfirm {
 		key := "assistant-todos.reopen_card"
@@ -895,6 +895,9 @@ func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summ
 		Summary: summary, ToolInput: args, SessionTitle: "Persona", DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
 	if conv, ok := s.session(ctx, machine, self); ok {
 		ix.Cwd = conv.Cwd
+	}
+	if autonomy.ExecuteTodoManage(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, machine, self), ix, todoID, func() bool { return s.isPrivacySpaceOutbound(ctx, ix) }, s.todoManageGuard(ctx, machine)) {
+		return "", nil // autonomous: a trusted caller, no privacy boundary and no live work, audited first (todo_gate.go)
 	}
 	r, err := s.ask(ctx, ix)
 	if errors.Is(err, errUserSpoke) {
@@ -971,34 +974,38 @@ func todoHasAgents(t Todo) bool {
 	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.DismissedAt == nil })
 }
 
-// todoHasWork: t is a task or agents work on it, so reopening it still confirms.
-func todoHasWork(t Todo, todosV2 bool) bool {
-	return t.Origin != "" || t.Supervision != nil || todoHasAgents(t) || todosV2 && externalRunActive(t.ExternalRun)
+// todoHasWork reports whether reopening t needs confirmation because it has supervised, Agent, or external work.
+func todoHasWork(t Todo) bool {
+	return t.Origin != "" || t.Supervision != nil || todoHasAgents(t) || externalRunActive(t.ExternalRun)
 }
 
 func todoCompleteCrossSession(t Todo, self string) bool {
 	return tododir.CompleteCrossSession(supervisorOf(t), t.Origin, self)
 }
 
-// todoCompleteNeedsConfirm reports whether completing t from session self has a real side effect
-// requiring owner confirmation: crossing conversation ownership or stopping/closing a live or hanging
-// linked Agent. Plain to-dos and same-session to-dos with no active Agents complete directly
-// (health-space outbound confirmation still runs via confirmOutbound).
-func (s *Service) todoCompleteNeedsConfirm(ctx context.Context, t Todo, self string) bool {
-	if todoCompleteCrossSession(t, self) {
-		return true
+// todoManageGuard is autonomy.TodoGuard over the to-dos now: a to-do todoPolicyBlocked keeps behind the owner is private,
+// one with a live Agent or an active external run is active, and one that is gone is both.
+func (s *Service) todoManageGuard(ctx context.Context, hintMachine string) autonomy.TodoGuard {
+	return func(id string) (bool, bool) {
+		t, ok := s.todoNow(id)
+		return !ok || s.todoPolicyBlocked(ctx, hintMachine, t), !ok || externalRunActive(t.ExternalRun) || s.todoHasActiveAgents(ctx, t)
 	}
-	if s.settings(ctx).todosV2On() && externalRunActive(t.ExternalRun) {
-		return true
-	}
-	return s.todoHasActiveAgents(ctx, t)
 }
 
-func sortTodosByDue(list []Todo, loc *time.Location) {
+// todoCompleteNeedsConfirm reports whether completing t from session self has a real side effect
+// requiring owner confirmation: crossing conversation ownership or closing work with a live or hanging
+// Agent or an active external run. Health-space outbound confirmation still runs via confirmOutbound.
+func (s *Service) todoCompleteNeedsConfirm(ctx context.Context, t Todo, self string) bool {
+	return todoCompleteCrossSession(t, self) || externalRunActive(t.ExternalRun) || s.todoHasActiveAgents(ctx, t)
+}
+
+func sortTodosByDue(list []Todo, loc *time.Location, boost ...bool) {
+	on := len(boost) > 0 && boost[0]
 	slices.SortStableFunc(list, func(a, b Todo) int {
 		ad, aok := a.dueBy(loc)
 		bd, bok := b.dueBy(loc)
-		return tododir.CompareByDue(a.DoneAt != nil, b.DoneAt != nil, ad, bd, aok, bok, a.Priority, b.Priority, a.CreatedAt, b.CreatedAt)
+		return tododir.CompareByDueWithOwnerPriority(on, a.DoneAt != nil, b.DoneAt != nil, ad, bd, aok, bok,
+			a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, a.CreatedAt, b.CreatedAt)
 	})
 }
 

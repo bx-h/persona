@@ -70,6 +70,22 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
+	writeBoundary := c.p.agent == "codex" && c.p.model.IsMain && c.p.origin != originInbox && !n.assistantLark(ctx).WriteBoundary.IsZero()
+	if writeBoundary {
+		if err := c.trustBoundaryHook(ctx, cwd, params); err != nil {
+			return err
+		}
+	}
+	if writeBoundary && !codexModeIsReadOnly(mode) {
+		params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
+		roots, err := n.codexBoundaryRoots(ctx, true, cwd)
+		if err != nil {
+			return err
+		}
+		if len(roots) > 0 && !codexModeIsReadOnly(mode) {
+			params["approvalPolicy"], params["sandbox"] = "on-request", "workspace-write"
+		}
+	}
 	if c.p.model.Model != "" {
 		params["model"] = c.p.model.Model
 	}
@@ -84,7 +100,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		memoryPrompt = codexMemoryPrompt(c.memDir)
 	}
 	if dev := prompts.RenderCodexInstructions(memoryPrompt,
-		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions)); dev != "" {
+		joinInstructionRemainderAndPolicy(remainder, c.p.model.systemLayer())); dev != "" {
 		params["developerInstructions"] = dev
 	}
 	var res struct {
@@ -117,7 +133,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.call(ctx, method, params, &res); err != nil {
 		if resume && isCodexArchivedError(err) {
 			n.logger.Printf("assistant codex %s: thread is archived, unarchiving once and retrying resume", short(id))
-			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": id}, nil); unarchiveErr != nil {
+			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": rawID}, nil); unarchiveErr != nil {
 				return fmt.Errorf("codex thread %s is archived and could not be unarchived: %w", short(id), unarchiveErr)
 			}
 			if retryErr := c.call(ctx, method, params, &res); retryErr != nil {
@@ -125,6 +141,23 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			}
 		} else {
 			return err
+		}
+	}
+	if writeBoundary {
+		if res.Thread.ID == "" {
+			return errors.New("Codex did not return a thread id for the main conversation write hook")
+		}
+		if err := c.attestBoundaryHook(ctx, res.Thread.ID); err != nil {
+			return err
+		}
+	}
+	if writeBoundary && !codexModeIsReadOnly(mode) {
+		var approval string
+		if err := json.Unmarshal(res.ApprovalPolicy, &approval); err != nil || approval != "on-request" {
+			return errors.New("Codex did not attest the main conversation's approval policy")
+		}
+		if params["sandbox"] == "workspace-write" && res.Sandbox.Type != "workspaceWrite" {
+			return errors.New("Codex did not attest the main conversation's workspace sandbox")
 		}
 	}
 	if res.Thread.ID == "" {
@@ -255,9 +288,22 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	for _, p := range paths {
 		input = append(input, map[string]any{"type": "localImage", "path": p})
 	}
+	c.p.mu.Lock()
+	sessionID := c.p.id
+	model := c.p.model.Model
+	isMain := c.p.model.IsMain
+	useEffort, modelEffort := c.p.model.UseEffort, c.p.model.Effort
+	c.p.mu.Unlock()
 	c.mu.Lock()
 	thread, turn := c.threadID, c.turnID
 	c.mu.Unlock()
+	_, main := n.writeBoundaryMain(sessionID)
+	writeBoundary := c.p.agent == "codex" && (main || isMain) && c.p.origin != originInbox && !n.assistantLark(ctx).WriteBoundary.IsZero()
+	if writeBoundary {
+		if err := c.attestBoundaryHook(ctx, thread); err != nil {
+			return err
+		}
+	}
 	if turn != "" {
 		err := c.call(ctx, "turn/steer", map[string]any{"threadId": thread, "input": input, "expectedTurnId": turn}, nil)
 		if err == nil {
@@ -268,13 +314,11 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 		n.logger.Printf("assistant codex %s: steer: %v; starting a turn instead", short(thread), err) // the turn just ended
 	}
-	_, effort := n.modesOf(c.p.id)
-	mode := n.codexPermissionMode(c.p.id)
-	c.p.mu.Lock()
-	if c.p.model.UseEffort {
-		effort = c.p.model.Effort
+	_, effort := n.modesOf(sessionID)
+	mode := n.codexPermissionMode(sessionID)
+	if useEffort {
+		effort = modelEffort
 	}
-	c.p.mu.Unlock()
 	params := map[string]any{"threadId": thread, "input": input}
 	if c.p.agent == traexAgent {
 		mode = traexPermissionMode(c.p.origin, mode)
@@ -287,8 +331,20 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		approval, _ := codexPolicy(mode)
 		params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(mode, c.memDir)
 	}
-	if c.p.model.Model != "" {
-		params["model"] = c.p.model.Model
+	if writeBoundary {
+		if !codexModeIsReadOnly(mode) {
+			params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
+		}
+		roots, err := n.codexBoundaryRoots(ctx, true, c.p.cwd)
+		if err != nil {
+			return err
+		}
+		if len(roots) > 0 && !codexModeIsReadOnly(mode) {
+			params["approvalPolicy"], params["sandboxPolicy"] = "on-request", codexBoundaryPolicy(roots)
+		}
+	}
+	if model != "" {
+		params["model"] = model
 	}
 	if effort != "" && effort != effortAuto { // auto: the model's own default, which is no effort at all for Codex
 		params["effort"] = effort
@@ -305,7 +361,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if c.p != nil {
 		c.p.printed()
 	}
-	n.ttft.arm(c.p.id, sentAt, res.Turn.ID)
+	n.ttft.arm(sessionID, sentAt, res.Turn.ID)
 	c.mu.Lock()
 	if res.Turn.ID != "" && c.endedTurnID != res.Turn.ID {
 		c.turnID = res.Turn.ID

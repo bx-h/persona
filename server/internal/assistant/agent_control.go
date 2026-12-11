@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,8 +38,12 @@ import (
 // the same one (#9089).
 var agentToolNames = assistantwire.AgentToolNames
 
-// AgentTools are the agents' own tools (mcpTools for an agent).
-func (s *Service) AgentTools() []proto.Tool { return toolsNamed(agentToolNames) }
+// AgentTools are the agents' own tools (mcpTools for an agent). wait_until is deliberately excluded from the static
+// list and added per verified session only while assistant.wait_until is on.
+func (s *Service) AgentTools() []proto.Tool {
+	names := slices.DeleteFunc(slices.Clone(agentToolNames), func(name string) bool { return name == assistantwire.WaitUntilTool })
+	return toolsNamed(names)
+}
 
 func isAgentTool(name string) bool {
 	for _, n := range agentToolNames {
@@ -106,7 +111,8 @@ func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machine
 			continue
 		}
 		pt := p.Tasks[idx]
-		if !pt.hasDedicatedTaskWorkspace() || strings.TrimSpace(pt.Cwd) == "" {
+		wsDir, dedicated := pt.dedicatedWorkspaceDir()
+		if !dedicated {
 			continue
 		}
 		if s.effectiveBoardMachine(pt.Machine) != effMachine {
@@ -121,7 +127,7 @@ func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machine
 				return Todo{}, false
 			}
 		}
-		if dirKey(pt.Cwd) != wantCwd {
+		if dirKey(wsDir) != wantCwd {
 			continue
 		}
 		active := t.DoneAt == nil || t.failedStart()
@@ -295,7 +301,9 @@ func (s *Service) toolAgentInterrupt(ctx context.Context, machine, self string, 
 	}
 	note, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", then) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err == nil {
-		err = s.call(sctx, am.ID, DeviceSessionSend, sendParams(c.SessionID, then, false), &sent)
+		p := sendParams(c.SessionID, then, false)
+		p["message_source"] = prompts.SentSource(self, then)
+		err = s.call(sctx, am.ID, DeviceSessionSend, p, &sent)
 	}
 	note.sent(sctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
 	if err != nil {
@@ -886,6 +894,7 @@ func (h *handedTask) sent(ctx context.Context, s *Service, text string) string {
 		} else {
 			h.todo.Supervision = &v
 		}
+		_ = s.reopenTodo(ctx, h.todo.ID) // #28527 new work leaves user_check; no-op otherwise
 	}
 	if _, err := s.appendFeed(ctx, h.self, feedRouted, h.todo.ID, map[string]string{"text": text, "from": routedFromAssistant,
 		"machine_id": h.run.MachineID, "session_id": h.run.SessionID}); err != nil {
@@ -946,11 +955,7 @@ const (
 	wakeResumed = "resumed"
 )
 
-// taskCardBody is a task card's body: none for a task that started its Agent.
-type taskCardBody struct {
-	Wake   string `json:"wake,omitempty"`
-	Reason string `json:"reason,omitempty"`
-}
+type taskCardBody = assistantwire.TaskCardBody
 
 // dropContinuation closes an aborted takeover and removes only its own brief link and scope event. Every current or
 // snapshot member follows the latest restored brief; a revision recheck prevents a stale brief read from overwriting a
@@ -1115,6 +1120,10 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 		if errors.Is(err, errNoSupervisor) {
 			return proto.TextResult(res, false) // not an error: there is nobody to tell, and the agent goes on
 		}
+		var limited supervisequeue.ReportRateLimitError
+		if errors.As(err, &limited) {
+			return proto.ErrorResult(proto.ToolErrorRateLimited, limited.Error(), limited.RetryAfterSeconds())
+		}
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
@@ -1133,6 +1142,12 @@ func (s *Service) agentTool(ctx context.Context, machine, session, name string, 
 		return proto.TextResult(res, false)
 	case "todo_bind_thread": // todo_thread.go
 		res, err := s.agentThreadTool(ctx, machine, session, args)
+		if err != nil {
+			return proto.TextResult(err.Error(), true)
+		}
+		return proto.TextResult(res, false)
+	case assistantwire.WaitUntilTool:
+		res, err := s.toolWaitUntil(ctx, machine, session, args)
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
@@ -1183,7 +1198,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		Watch      *agentParkWatchRequest       `json:"watch"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
-		return "", fmt.Errorf("arguments: %v", err)
+		return "", supervisequeue.FormatReportArgsError(err)
 	}
 	switch a.Kind {
 	case upReportProgress, upReportQuestion, upReportBlocked, upReportDone:
@@ -1266,11 +1281,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "Nobody receives this: your work is not a task Persona supervises. Ask the user what you need the usual way.", errNoSupervisor
 	}
 
+	var rejectionKey string
 	if a.ReportID != "" {
 		if len(a.ReportID) != 36 || strings.ContainsAny(a.ReportID, "/\\") || a.ReportedAt.IsZero() {
 			return "", errors.New("invalid report receipt identity")
 		}
 		receiptKey := "assistant.worker_report." + t.ID + "." + machine + "." + session + "." + a.ReportID
+		rejectionKey = receiptKey + ".rejection"
 		unlock := lockReportReceipt(receiptKey)
 		defer unlock()
 		if st := s.store(); st != nil {
@@ -1312,14 +1329,23 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err != nil {
 		return "", err
 	}
-	if !s.upReports.Allow(machine, session, now, reportLimit, reportWindow) {
-		return "", fmt.Errorf("too many reports: at most %d in %d minutes; put what is left into one report later", reportLimit, int(reportWindow.Minutes()))
-	}
+	var findings []investigationFinding
 	if a.Findings != nil {
-		findings, err := cleanInvestigationFindings(*a.Findings)
+		findings, err = cleanInvestigationFindings(*a.Findings)
 		if err != nil {
 			return "", err
 		}
+	}
+	allowed, retryAfter := s.upReports.AllowRetry(machine, session, now, reportLimit, reportWindow)
+	if !allowed {
+		return "", supervisequeue.NewReportRateLimitError(reportLimit, reportWindow, supervisequeue.RetryAfterSeconds(retryAfter))
+	}
+	defer func() {
+		if reportErr != nil {
+			s.upReports.Release(machine, session, now)
+		}
+	}()
+	if a.Findings != nil {
 		version, err := s.recordInvestigationFindings(ctx, t, SessionRef{MachineID: machine, SessionID: session}, findings, now)
 		if err != nil {
 			return "", err
@@ -1373,6 +1399,21 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
+			if st := s.store(); rejectionKey != "" && st != nil {
+				// Claim the notice under the receipt lock before raising it. The report itself can still succeed
+				// on retry if the delivery association or another prerequisite has changed.
+				var notified bool
+				found, readErr := st.Setting(ctx, rejectionKey, &notified)
+				if readErr != nil {
+					return "", errors.Join(err, readErr)
+				}
+				if found && notified {
+					return "", err
+				}
+				if writeErr := st.PutSetting(ctx, rejectionKey, true); writeErr != nil {
+					return "", errors.Join(err, writeErr)
+				}
+			}
 			detail, associationPR := err.Error(), ""
 			if errors.Is(err, errRuntimeDeliveryAssociation) {
 				repair, _ := json.Marshal(map[string]any{"id": t.ID, "role": "delivery", "urls": []string{a.PR}})

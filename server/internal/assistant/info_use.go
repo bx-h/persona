@@ -11,7 +11,7 @@ import (
 )
 
 // What usage is told of a piece of information on its way somewhere (#13246, docs/assistant/health.md "Using
-// information by scene", unified dispatch and supervision design section 3.4). Two sources, by scene:
+// information by scene"). Two sources, by scene:
 //
 //   - A text leaving Persona (handed to an agent, a push, sent to other people, written to the knowledge base: scenes
 //     3, 4, 5 and 7) carries its own categories, tagged on the spot within infoTagExitTimeout, and its track's default
@@ -24,8 +24,8 @@ import (
 // With no model set up for info.tag nothing is tagged: a text or a conversation then carries its track's default
 // categories, as before tagging (the health space's every switch stays on, the main space's off).
 
-// infoTagExitTimeout bounds tagging a text on its way out.
-const infoTagExitTimeout = 3 * time.Second
+// infoTagExitTimeout bounds tagging a text on its way out. It is a var so tests can compress the budget.
+var infoTagExitTimeout = 3 * time.Second
 
 // infoTagConfig resolves the active ai.Config for info.tag when tagging is enabled and usable.
 func (s *Service) infoTagConfig(ctx context.Context) (ai.Config, bool) {
@@ -58,6 +58,17 @@ func (s *Service) infoTagTurnEnded(ctx context.Context, sid string) {
 	if sid != "" && s.infoTagging(ctx) {
 		s.infoTagWaiting.Set(sid, true)
 	}
+}
+
+// infoTagTurnStart starts tagging the turn of conversation machine/sid that just ended, when it waits for that, in the
+// background. The owner's follow-up usually comes within the done delay the settle timer waits (infoTagTurnSettled);
+// a send then settles the waiting tag itself and waits for the model call on its own path, up to infoTagExitTimeout.
+// Started at the turn's end, the call runs while the owner reads and types, and the send joins it (infotagwait), so it
+// rarely waits. Nothing about what the send carries changes: a tag that is late or fails still sends
+// categories_unknown, and the settle timer still tags a turn this run could not (one still shown as working, a model
+// that failed).
+func (s *Service) infoTagTurnStart(ctx context.Context, machine, sid string) {
+	s.infoTagWaiting.Start(ctx, sid, s.infoTagLatest(machine, sid, infoTagTurnTimeout))
 }
 
 // trackFloor is what everything from track space carries at least: its default categories (none for the main

@@ -61,6 +61,8 @@ const there: Record<string, string> = {
   "/tmp/reports/daily.html": "file",
   "/tmp/reports/archive.htm": "dir",
   [String.raw`C:\Work Tree\source\index.ts`]: "file",
+  [String.raw`C:\workspace\src\example.cs`]: "file",
+  "C:/workspace/src/example.cs": "file",
 };
 
 beforeEach(() => {
@@ -121,6 +123,27 @@ describe("links in messages", () => {
     expect([...rendered(split).children].map((el) => [el.tagName, el.textContent])).toEqual([
       ["A", "a/src/index.ts"], ["BUTTON", "Attachment"], ["A", "b/src/index.ts"],
     ]);
+  });
+
+  it("keeps a device path like /dev/vda1 as written instead of a basename file chip (UX review D8)", async () => {
+    // Simulate an older node that classifies the block device as a regular file; the client guard must still refuse it.
+    api.mockImplementation(async (url: string) => {
+      const q = new URL(url, "http://x").searchParams;
+      return { stats: q.get("paths")!.split("\n").map((p) => ({ path: p, kind: p === "/dev/vda1" ? "file" : "missing", size: 0 })) };
+    });
+    const text = "| 检查项 | 结果 | 说明 |\n| --- | --- | --- |\n| 根分区设备 | `/dev/vda1` | 挂载点 / |\n";
+    askPaths("mac", "/repo", textPaths(text));
+    await settle();
+    for (const html of [
+      renderToStaticMarkup(<Markdown text={text} mid="mac" cwd="/repo" />),
+      renderToStaticMarkup(<PathText text={text} mid="mac" cwd="/repo" />),
+    ]) {
+      expect(linkLabels(html)).toEqual([]);
+      expect(html).not.toContain("<a ");
+      expect(html).toContain("/dev/vda1");
+      // the label must not be shortened to the basename "vda1" with a file glyph chip
+      expect(html).not.toMatch(/>\s*vda1\s*</);
+    }
   });
 
   it("disambiguates actual Markdown links across prose and table cells, not hidden code or explicit links", async () => {
@@ -310,6 +333,32 @@ describe("links in messages", () => {
       closePanel();
     }
   });
+
+  it.each([String.raw`C:\workspace\src\example.cs:28`, "C:/workspace/src/example.cs:28:5"])(
+    "links detected Windows reference %s only after stat and retains its line", async (path) => {
+      const host = document.createElement("div");
+      const root = createRoot(host);
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      try {
+        for (const text of [`See ${path}`, `See \`${path}\``]) {
+          closePanel();
+          act(() => root.render(<Markdown text={text} mid="windows-node" cwd="C:/workspace/other" />));
+          await act(settle);
+          const link = host.querySelector<HTMLAnchorElement>("a")!;
+          expect(link).not.toBeNull();
+          act(() => link.click());
+          expect(getPanel()).toMatchObject({ mid: "windows-node", path: String.raw`C:\workspace\src\example.cs`, line: 28 });
+        }
+        const paths = api.mock.calls.flatMap(([url]) => new URL(url, "https://example.com").searchParams.get("paths")?.split("\n") ?? []);
+        expect(paths).not.toContain(path);
+        expect(paths).toContain(path.replace(/:28(?::5)?$/, ""));
+      } finally {
+        act(() => root.unmount());
+        vi.unstubAllGlobals();
+        closePanel();
+      }
+    },
+  );
 
   it("opens a path in the file panel at its line; a modified click is the browser's", () => {
     const click = (over: Partial<React.MouseEvent> = {}) => ({ button: 0, defaultPrevented: false, preventDefault: vi.fn(), ...over }) as unknown as React.MouseEvent;

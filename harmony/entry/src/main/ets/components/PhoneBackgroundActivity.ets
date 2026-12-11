@@ -1,10 +1,12 @@
+import { SupervisionRoleActivity } from './SupervisionRoleActivity';
+import { resolveChatEntityNavigation } from '../models/SideSessions';
 import type { BackgroundRound } from '../core/BackgroundActivity';
 import { activityFeedRound, splitBackgroundRounds } from '../core/BackgroundActivity';
 import type { BackgroundStallPresentation } from '../core/HomeTerminal';
 import { resolveBackgroundStallPresentation } from '../core/HomeTerminal';
 import type { TranscriptItem } from '../core/Domain';
 import { i18n } from '@kit.LocalizationKit';
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { PersonaSheetHeader } from '../design/NormalizedPrimitives';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -24,6 +26,13 @@ import { Motion } from '../design/Motion';
 import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
 import { Disclosure, DisclosureChevron } from './Disclosure';
+
+const VERDICT_LABELS = new Map<string, string>([
+  ['accepted', 'phone_todo_row_accepted'],
+  ['rework', 'phone_todo_review_rework'],
+  ['needs_user', 'phone_todo_review_needs_user'],
+  ['cancelled', 'phone_todo_row_cancelled']
+]);
 
 @ComponentV2
 export struct PhoneBackgroundActivity {
@@ -63,6 +72,13 @@ export struct PhoneBackgroundActivity {
     const main = this.model.mainActivityRow();
     return this.ticket === ticket && this.model.owns(this.generation, this.scope) &&
       main !== undefined && this.model.target(main) === this.target;
+  }
+
+  @Monitor('model.collaborationRolesEnabled')
+  rolesChanged(): void { if (this.current(this.ticket)) void this.load(); }
+
+  private rolesEnabled(): boolean {
+    return this.model.collaborationRolesEnabledFor(this.row.manager);
   }
 
   @Monitor('model.profile', 'model.connected', 'model.mainId', 'model.mainMachineId')
@@ -112,7 +128,7 @@ export struct PhoneBackgroundActivity {
         if (!this.current(ticket)) return;
         const actual = this.model.mainActivityRow();
         const running = actual?.state === 'working' || actual?.state === 'running' || Wire.bool(actual?.data() || {}, 'working');
-        const next = Array.from(splitBackgroundRounds(items, running).rounds);
+        const next = Array.from(splitBackgroundRounds(items, running, this.rolesEnabled()).rounds);
         this.rounds = reconcileBoundRows(this.rounds, next, (round: BackgroundRound) => round.id,
           this.model, this.model, this.scope, this.scope);
         this.more = more;
@@ -266,9 +282,9 @@ export struct PhoneBackgroundActivity {
   private activityTime(agent: TodoWorkspaceAgent): string {
     const row = this.listed(agent);
     const data = row?.data() || {};
-    const at = Date.parse(Wire.text(data, 'activity_at') || Wire.text(data, 'updated_at'));
+    const at = Wire.text(data, 'activity_at') || Wire.text(data, 'updated_at');
     const locale = this.model.language && this.model.language !== 'default' ? this.model.language : i18n.getSystemLanguage();
-    return relativeActivityDate(at, Date.now(), locale, tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday')) || tr('activity_no_motion');
+    return phoneWhenText(at, Date.now(), locale) || tr('activity_no_motion');
   }
 
   private isActiveDispatchStage(item: Record<string, Object>): boolean {
@@ -444,22 +460,57 @@ export struct PhoneBackgroundActivity {
     else if (Wire.text(item, 'kind') === 'answered') { this.answered(item) }
   }
 
+  private recordOutcome(round: BackgroundRound): string {
+    const summary = round.summary;
+    if (!summary) return '';
+    const verdict = summary.verdict === 'rework' && !summary.round ? 'todo_wait_blocker_changes_requested'
+      : VERDICT_LABELS.get(summary.verdict || '');
+    return verdict ? tr(verdict).replace('{round}', String(summary.round || '')) + ' · ' + summary.text : summary.text;
+  }
+
+  private recordLabel(round: BackgroundRound): string {
+    const outcome = this.recordOutcome(round);
+    if (!outcome) return round.sourceTitle || tr('activity_record');
+    const source = round.sourceTitle || (round.sourceKind === 'notice' ? tr('activity_task_notice') : '');
+    const label = round.sourceKind === 'supervision'
+      ? '@' + (source || tr('chat_forward_source_supervision')).replace(/^@/, '') : source;
+    return label ? label + ' · ' + outcome : outcome;
+  }
+
   @Builder activity(binding: BoundRow<BackgroundRound>) {
     Column({ space: 16 }) {
-      this.disclosure(tr('activity_record'), binding.value.id, 'supervision-record')
+      if (binding.value.supervisionActivity && this.rolesEnabled()) {
+        SupervisionRoleActivity({
+          activity: binding.value.supervisionActivity!, model: this.model, row: this.row, identity: binding.value.id,
+          outcome: this.recordOutcome(binding.value), open: this.opened.includes(binding.value.id),
+          onToggle: (): void => this.toggle(binding.value.id),
+          onLink: (address: string): void => {
+            if (!this.current(this.ticket) || !this.rolesEnabled()) return;
+            const owner = this.row.manager || this.model.profile.manager;
+            const navigation = resolveChatEntityNavigation(address, this.model, owner);
+            if (navigation.row) this.onOpen(navigation.row);
+            else if (this.onScopedLink) this.onScopedLink(address, owner);
+            else this.onLink(address);
+          }
+        })
+      } else {
+        this.disclosure(this.recordLabel(binding.value), binding.value.id, 'supervision-record')
+      }
       if (this.opened.includes(binding.value.id)) {
-        Column({ space: 6 }) {
-          Text(tr('activity_input'))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-          Text(binding.value.items[0].text || '').width('100%')
-            .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('bodyReading'))
-            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
-            .fontColor(Colors.ink)
-        }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.activity_answer_chip')).borderRadius(14).id('supervision-input')
+        if (!binding.value.supervisionActivity || !this.rolesEnabled()) {
+          Column({ space: 6 }) {
+            Text(tr('activity_input'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+            Text(binding.value.items[0].text || '').width('100%')
+              .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyReading'))
+              .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+              .fontColor(Colors.ink)
+          }.width('100%').padding(12).alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.activity_answer_chip')).borderRadius(14).id('supervision-input')
+        }
         this.disclosure(tr('work_summary'), 'work:' + binding.value.id, 'work-head')
         if (this.opened.includes('work:' + binding.value.id)) {
           ForEach(binding.value.items.slice(1), (item: TranscriptItem) => {

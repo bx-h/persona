@@ -13,7 +13,7 @@ import { exchangeSteps, parseUserText, segmentIdentity, isLoopTick, isOwnMessage
 import { withoutCutMark } from "../../lib/tool-detail";
 import { usageKey } from "../../lib/turn-usage";
 import type { Item } from "../../lib/types";
-import { ENGINE_SWITCH_KIND } from "../../lib/engine-switch";
+import { ENGINE_SWITCH_KIND, legacyEngineSwitch } from "../../lib/engine-switch";
 import { isApprovalResult } from "../../lib/injected";
 import { parseInternalCardReview } from "../../lib/internal-card-review";
 import { planCardStep, turnWorkId, workBlocks, type ToolStep, type WorkNode } from "../../lib/work-groups";
@@ -24,14 +24,16 @@ import { cx, EASE } from "../../ui/atoms";
 import { ChannelMark, OriginMark } from "../../ui/ChannelMark";
 import { openerFrom, type ExternalOrigin } from "../../lib/conversation-origins";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
+import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/assistant-blocks";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
 import { CardReplyNote } from "./CardReplyNote";
 import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "./Messages";
 import { ModelChangeDivider } from "./ModelChangeDivider";
+import { ReplyModelLabel } from "./ReplyModel";
+import type { ReplyModel } from "../../lib/model-change";
 import { EngineSwitchDivider } from "./EngineSwitchDivider";
-import { SourceMessage } from "./SourceMessage";
 import { SideRequestFrame } from "./SideRequestLabel";
 import { ContextGroup } from "./ContextGroup";
 import type { InlineBubbleContent } from "./InlineUserBubble";
@@ -41,7 +43,7 @@ import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
 import { LazyReplyPorts, LazyTurnChanges, LazyTurnImages } from "./LazyTurnExtras";
 import { MessageActions } from "./MessageActions";
-import { useChatActions } from "./chat-actions";
+import { useChatActions, type ChatActions } from "./chat-actions";
 import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
 import type { ContextRef } from "../../lib/links";
@@ -68,6 +70,8 @@ import { inOpenedFold, useExpanded, useWorkGroupExpansion } from "./expanded";
 
 // a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
 const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
+// Source messages load when the transcript contains an automatic or relayed input.
+const SourceMessage = lazy(() => import("./SourceMessage").then((m) => ({ default: m.SourceMessage })));
 // botmux sessions as in Lark: only a botmux session's chat needs them
 const BotmuxPart = lazy(() => import("./BotmuxMessages"));
 // Out-of-band tool views (UI v12 route maps, etc.): lazy-loaded only when a turn carries Fold.tool_views or tool_result.tool_views
@@ -98,8 +102,8 @@ export const MODEL_DIVIDER_HEIGHT = 42.5;
 export const ENGINE_DIVIDER_HEIGHT = MODEL_DIVIDER_HEIGHT;
 /** Compact tool view card height estimate before a deferred turn mounts. */
 export const TOOL_VIEW_HEIGHT = 244;
-/** A promoted relay's collapsed source row before it mounts: card padding, source title, disclosure and their gaps. */
-const PROMOTED_RELAY_SOURCE_HEIGHT = 72;
+/** A promoted source's collapsed row before it mounts: card padding and the inline disclosure. */
+const PROMOTED_RELAY_SOURCE_HEIGHT = 40;
 
 /** A finished exchange's height in px before it is first drawn (content-visibility, docs/web/web.md "Long chats"), by
  *  its text the way bubbleLines counts it: its bubble (folded past BUBBLE_MAX_LINES), its words at 2.5 times the
@@ -170,29 +174,63 @@ function SendGutterMark({ state, processing }: { state?: SendGutterState; proces
   );
 }
 
+function shareBlockFrom(
+  element: HTMLElement,
+  boundary: Element | null,
+  shareSelection: NonNullable<ChatActions["shareSelection"]>,
+  meta: { role: "assistant" | "user"; itemId?: string; speaker?: string; ts?: string },
+): void {
+  if (!element.isConnected) return;
+  const doc = element.ownerDocument;
+  doc.getSelection()?.removeAllRanges();
+  const range = doc.createRange();
+  range.selectNode(element);
+  void import("../../lib/selection-snapshot").then(({ captureSelectionSnapshot }) => {
+    if (!element.isConnected) return;
+    const snapshot = captureSelectionSnapshot(range, { boundary });
+    if (!snapshot) return;
+    shareSelection({ ...meta, snapshot });
+  });
+}
+
 /** `sendState`: a message not in the transcript yet (a sending bubble, the outbox's), marked for the sync scenarios
  *  (spec/fixtures/sync); the transcript's own bubbles have none. `starting`: the first message of a conversation still
  *  starting (the new-conversation page, #1697): drawn as it will be once sent, without actions (there is nothing yet to
  *  act on) and without "Sending…" (the page says it is preparing). */
 /** `onDelete`: a message only on this device (a failed send): its menu ends in Delete, and it has no Rewind (it is not in
  *  the transcript to go back to). */
-export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, gutterState, starting, onDelete }: {
+export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, gutterState, starting, onDelete, turnLive }: {
   msg: UserMessage; mid: string; sid: string; lineId?: string; pending?: boolean; sendState?: "sending" | "sent" | "failed";
-  dimmed?: boolean; gutterState?: SendGutterState; starting?: boolean; onDelete?: () => void;
+  dimmed?: boolean; gutterState?: SendGutterState; starting?: boolean; onDelete?: () => void; turnLive?: boolean;
 }) {
   const own = isOwnMessage(msg);
   const chat = useChatActions();
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const shareSelection = chat?.shareSelection;
+  const local = pending || starting;
+  const confirmed = !local && !sendState;
+  const shareBlock = useMemo<BlockShareHandler | null>(() => {
+    if (!confirmed || onDelete || !shareSelection) return null;
+    return (element) => shareBlockFrom(element, bubbleRef.current ?? element.parentElement, shareSelection, {
+      role: "user",
+      itemId: msg.id,
+      ts: msg.ts,
+    });
+  }, [confirmed, onDelete, shareSelection, msg.id, msg.ts]);
   const feedback = useMessageFeedback(mid, sid, msg.client_msg_id ?? msg.id?.replace(/^(pending:|outbox:)/, "") ?? "");
+  // A transcript echo confirms delivery. A short-lived send receipt cannot tell how long this turn is running.
+  const waiting = confirmed && turnLive && msg.queued;
+  const delivery = waiting && <span className="text-label text-right text-ink-2">{t("chat-segmentview.queued")}</span>;
   // the chat's last message keeps its time on screen under the bubble (#5285); a hover shows the others' beside it
-  const pinned = useIsLatestMessage(msg.ts) && !pending && !starting;
-  const editNode = !pending && !starting && !sendState && chat?.inPlaceEdit?.targetId === msg.id ? chat.inPlaceEdit.node : undefined;
-  const switcher = !pending && !starting && !sendState && !editNode ? chat?.branchSwitchers?.[msg.id] : undefined;
+  const pinned = useIsLatestMessage(msg.ts) && !local && !waiting;
+  const editNode = confirmed && chat?.inPlaceEdit?.targetId === msg.id ? chat.inPlaceEdit.node : undefined;
+  const switcher = confirmed && !editNode ? chat?.branchSwitchers?.[msg.id] : undefined;
   // the message an extension opened the conversation with (#3758)
   const { opening } = useChatContext();
   const openedBy = opening && opening.id === msg.id ? opening : undefined;
   const botmuxDecoded = Boolean(msg.botmux) && useBotmuxMode() !== "all";
   const rawTexts = useMemo(() => msg.rawInput?.filter((item) => item.kind === "text") ?? [], [msg.rawInput]);
-  const cutInput = !pending && !starting && !sendState && !botmuxDecoded ? rawTexts.find((item) => item.full_size) : undefined;
+  const cutInput = confirmed && !botmuxDecoded ? rawTexts.find((item) => item.full_size) : undefined;
   const full = useFullText(cutInput, mid, sid);
   const loadedParsed = useMemo(() => {
     if (!full.loaded || !cutInput) return null;
@@ -226,7 +264,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
   const cardPlace = useContext(CardReplyPlaces).get(msg.id);
   // plan B: a card's answer that the hub has is one quiet line (CardReplyNote); one still sending, failed, being edited,
   // quoting or forwarding keeps its bubble with its state and actions
-  if (fromCard && !pending && !starting && !sendState && !onDelete && !editNode && !split && forwards.length === 0 && !displayTrailer) {
+  if (fromCard && confirmed && !onDelete && !editNode && !split && forwards.length === 0 && !displayTrailer) {
     const attachments = msg.images.length > 0 || Boolean(msg.photos?.length) || Boolean(msg.files?.length) || contexts.length > 0;
     const attached = Boolean(cardPlace?.attached) && !attachments;
     return (
@@ -238,7 +276,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
         <CardReplyNote reply={{ ...fromCard, text: whole }} attached={attached} loaded={Boolean(cardPlace?.loaded)} mid={mid} sid={sid} />
         {full.more}
-        {msg.queued && feedback !== "" && <span className="text-[11px] text-ink-3 whitespace-nowrap">{t("chat-segmentview.queued")}</span>}
+        {delivery}
       </div>
     );
   }
@@ -247,10 +285,10 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
     const bubble = <BubbleText text={text} quotes={split?.quotes} forwards={forwards} blocks={displayContexts} fromCard={fromCard?.view} side={side}
       ts={pending || starting ? undefined : msg.ts} mid={mid} sid={sid} own={own} dimmed={Boolean(dimmed && !starting)}
       gutterState={starting ? undefined : gutterState} gutterProcessing={feedback === "processing"} inline={inline} images={msg.images} />;
-    const imageOnlyRewind = !editNode && !displayText && forwards.length === 0 && msg.images.length > 0 && !pending && !starting && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
+    const imageOnlyRewind = !editNode && !displayText && forwards.length === 0 && msg.images.length > 0 && !local && !onDelete && Boolean(chat?.rewind?.editInPlace) && !chat?.viewingHistory;
     const imageStrip = msg.images.length > 0 && <MessagePictures items={msg.images} mid={mid} sid={sid} />;
     return (
-      <div className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={pending || starting || sendState ? undefined : [msg.id, ...msg.images.map((i) => i.id)].join(" ")}>
+      <div ref={bubbleRef} className="ml-auto flex max-w-[min(100%,488px)] min-w-0 flex-col items-end gap-1.5 pl-[12%]" style={pending ? { animation: `fade-up 300ms ${EASE} both` } : undefined} data-user-bubble data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint} data-send-state={sendState} data-items={confirmed ? [msg.id, ...msg.images.map((i) => i.id)].join(" ") : undefined}>
         {imageOnlyRewind ? (
           <MessageActions text="" isUser imageOnly userMessage={msg} ts={msg.ts} side messageId={msg.id} images={msg.images} className="max-w-full">
             {imageStrip}
@@ -264,9 +302,9 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
             : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={onDelete ? undefined : msg} onDelete={onDelete}
             starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
-            pinSource={!onDelete && !sendState && !pending && !starting && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts } : undefined}
-            images={msg.images} photos={msg.photos} disabled={Boolean(starting || pending)} className="max-w-full">
-            {bubble}
+            pinSource={!onDelete && confirmed && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts } : undefined}
+            images={msg.images} photos={msg.photos} disabled={Boolean(local)} className="max-w-full">
+            <BlockShareContext.Provider value={shareBlock}>{bubble}</BlockShareContext.Provider>
           </MessageActions>
         ))}
         {full.more}
@@ -276,10 +314,8 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
             {pinned && <span className="text-[11px] text-ink-3 tabular-nums" data-latest-time>{clock(msg.ts)}</span>}
           </div>
         )}
-        {/* a message waiting its turn says so under it; one on its way (Sending, Processing, delivery unknown) is said once,
-            by the chat's status line under the last message (ChatView's data-message-feedback), not here as well */}
-        {msg.queued && !pending && !starting && feedback !== "" && <span className="text-[11px] text-ink-3 whitespace-nowrap">{t("chat-segmentview.queued")}</span>}
-        {!pending && !starting && <ChannelSource clientMsgId={msg.client_msg_id} openedBy={openedBy} />}
+        {delivery}
+        {!local && <ChannelSource clientMsgId={msg.client_msg_id} openedBy={openedBy} />}
       </div>
     );
   };
@@ -395,7 +431,7 @@ const ANSWER = "[&_.prose-j]:text-[length:var(--chat-body)]! [&_.prose-j]:leadin
  *  it); only a finished turn's last reply has the bar under it (`bar`, #5314).
  *  Memo'd: the chat context changes with every streamed item, so each SegmentView re-renders; a finished answer's
  *  props stay the same and it is skipped (#3024). */
-export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, fade, stripCloseout, bar, cut, usage, usageMs, ttftMs }: {
+export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, fade, stripCloseout, bar, cut, usage, usageMs, ttftMs, replyModel }: {
   item?: Item;
   streaming?: string;
   mid?: string;
@@ -412,15 +448,31 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
   usage?: string;
   usageMs?: number;
   ttftMs?: number;
+  /** The model that wrote it, under its words (#26534, ReplyModel.tsx): a finished exchange's reply only. A priced
+   *  reply's cost card names it instead (#28697). */
+  replyModel?: ReplyModel;
 }) {
   // a long answer the hub cut for the page: its start, and "View full text" under it
+  const chat = useChatActions();
+  const answerRef = useRef<HTMLDivElement>(null);
   const live = streaming !== undefined;
+  const shareSelection = chat?.shareSelection;
+  const speaker = chat?.speaker;
+  const shareBlock = useMemo<BlockShareHandler | null>(() => {
+    if (live || !shareSelection) return null;
+    return (element) => shareBlockFrom(
+      element,
+      answerRef.current ?? element.closest<HTMLElement>("[data-answer]") ?? element.parentElement,
+      shareSelection,
+      { role: "assistant", itemId: item?.id, speaker, ts: item?.ts },
+    );
+  }, [live, shareSelection, item?.id, item?.ts, speaker]);
   const full = useFullText(live ? undefined : item, mid, sid);
   const text = streaming ?? (stripCloseout ? stripCloseout(full.text, !item?.full_size || (Boolean(mid && sid) && !full.more)) : full.text);
   if (!text) return null;
   const cwd = mid && sid ? getSession(mid, sid)?.cwd : undefined;
   return (
-    <MessageActions text={text} ts={item?.ts} itemId={item?.id} bar={bar} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined}
+    <MessageActions text={text} ts={item?.ts} itemId={item?.id} bar={bar} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} replyModel={bar ? replyModel?.answered : undefined}
       starSource={!live && mid && sid && item?.id ? { mid, sid, item: item.id, seq: item.seq, fingerprint: item.source_fingerprint } : undefined}
       pinSource={!live && mid && sid && item?.id ? { mid, sid, id: item.id, lineId, role: "assistant", ts: item.ts } : undefined}
       textLang={item?.text_lang}
@@ -432,15 +484,18 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
         },
       } : undefined}>
       {cut && <p className="mb-1 text-[13px] leading-[1.384615] text-ink-2" data-cut-short>{t("chat-messageactions.cut_short")}</p>}
-      <div className={ANSWER} data-answer={live ? "streaming" : true} data-source-fingerprint={item?.source_fingerprint} data-items={item?.id}>
+      <div ref={answerRef} className={ANSWER} data-answer={live ? "streaming" : true} data-source-fingerprint={item?.source_fingerprint} data-items={item?.id}>
         {/* the cards in it are this item's blocks (ui/AssistantCard.tsx): `<item id>/<n>` */}
-        <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
-          <MarkdownOnDemand text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
-        </CardItem.Provider>
+        <BlockShareContext.Provider value={shareBlock}>
+          <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
+            <MarkdownOnDemand text={text} mid={mid} cwd={cwd} replyItem={item?.id} streaming={live || undefined} fade={fade || undefined} lineBreaks />
+          </CardItem.Provider>
+        </BlockShareContext.Provider>
       </div>
       {full.more}
       {!live && mid && sid && <LazyReplyFiles text={text} mid={mid} cwd={cwd} />}
       {!live && mid && sid && <LazyReplyPorts text={text} mid={mid} sid={sid} cwd={cwd} />}
+      {!live && replyModel && <div className="mt-1.5"><ReplyModelLabel model={replyModel} /></div>}
     </MessageActions>
   );
 });
@@ -448,13 +503,13 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
 /** Freshness reaches only the single visible persisted text, not every paragraph hidden in its execution summary: it
  *  reads its own id (fresh-words.ts), so a new reply renders these words, not every exchange. `done`: its turn is over,
  *  so the words have the bar under them (cindy: never while the turn runs). */
-const LatestAnswer = memo(function LatestAnswer({ item, streaming, mid, sid, lineId, noCloseout, done, cut, usage, usageMs, ttftMs }: { item?: Item; streaming?: string; mid: string; sid: string; lineId?: string; noCloseout?: boolean; done?: boolean; cut?: boolean; usage?: string; usageMs?: number; ttftMs?: number }) {
+const LatestAnswer = memo(function LatestAnswer({ item, streaming, mid, sid, lineId, noCloseout, done, cut, usage, usageMs, ttftMs, replyModel }: { item?: Item; streaming?: string; mid: string; sid: string; lineId?: string; noCloseout?: boolean; done?: boolean; cut?: boolean; usage?: string; usageMs?: number; ttftMs?: number; replyModel?: ReplyModel }) {
   const persisted = streaming === undefined ? item?.id : undefined;
   const fresh = useFreshWords(mid, sid, persisted);
   const bar = Boolean(done && persisted);
   const stripCloseout = useCloseoutReader(Boolean(noCloseout));
-  if (stripCloseout && item?.text?.trim() && !item.full_size && !stripCloseout(item.text)) return null;
-  return <div data-latest-text><Answer item={item} streaming={streaming} mid={mid} sid={sid} lineId={lineId} fade={persisted ? fresh : undefined} stripCloseout={stripCloseout} bar={bar || undefined} cut={cut} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} /></div>;
+  if (streaming === undefined && stripCloseout && item?.text?.trim() && !item.full_size && !stripCloseout(item.text)) return null;
+  return <div data-latest-text><Answer item={item} streaming={streaming} mid={mid} sid={sid} lineId={lineId} fade={persisted ? fresh : undefined} stripCloseout={stripCloseout} bar={bar || undefined} cut={cut} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} replyModel={persisted ? replyModel : undefined} /></div>;
 });
 
 /** Move a running reply between its two positions without restarting streaming or discarding loaded full text. */
@@ -492,8 +547,10 @@ export const SegmentView = memo(function SegmentView({
   busy,
   dockTurnClock,
   liveLabel,
+  launcher,
 }: {
   seg: Segment;
+  launcher?: string;
   lineId?: string;
   live: boolean;
   mid: string;
@@ -519,7 +576,10 @@ export const SegmentView = memo(function SegmentView({
   /** Semantic stage label for a live foreground turn summary, forwarded into WorkGroup. */
   liveLabel?: string;
 }) {
-  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
+  const { subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, closeoutSegment, children, windowHistory, windowDrawn, suppressWindowMount, registerJumpSettled } = useChatContext();
+  const turnDone = !live && !seg.turnContinues;
+  const showFinishedDetails = turnDone && !trace;
+  const collaborationRoles = rolesOn === true && !trace;
   const own = useMemo(() => exchangeSteps(seg), [seg]);
   // A long chat creates every section and its estimate up front, but not every rich body. Once drawn (including while it
   // was live or among the final two) an exchange stays mounted: scrolling cannot throw away a menu, focus or selection.
@@ -545,9 +605,9 @@ export const SegmentView = memo(function SegmentView({
   const plan = useMemo(() => planCardStep(steps), [steps]);
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
-      isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), live, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, liveLabel]);
+      isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), !turnDone, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles, turnLive: live, plan, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, collaborationRoles, plan, liveLabel]);
   const identity = segmentIdentity(seg);
   const resolvedLineId = lineId ?? identity;
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
@@ -558,8 +618,8 @@ export const SegmentView = memo(function SegmentView({
   const last = steps.at(-1);
   const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
   const nodes = useMemo(
-    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
-    [steps, live, turnStart, newWords, identity, seg.cut, workOpen, scope],
+    () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
+    [steps, live, turnStart, newWords, identity, seg.cut, collaborationRoles, workOpen, scope],
   );
   useCallSeeker(scope, nodes);
   // the pictures the agent looked at this turn, between its work and its last words
@@ -635,28 +695,30 @@ export const SegmentView = memo(function SegmentView({
     const el = box.current;
     return offscreen && el ? offscreen(el) : undefined;
   }, [offscreen]);
-  const divided = Boolean(seg.modelChange);
+  // only a refusal's fallback draws a divider; any other change of model is the reply's own label (#26534)
+  const divided = Boolean(seg.modelChange?.refusal);
   // the files this finished Agent exchange changed (cindy's TurnChangesCard): its own edits, never a Persona
   // conversation's (super rules 0 and 4), never while it runs, never in a supervision trace, and never when the page
   // starts inside it (no message of the user's): edits before the page would be missing from its counts
   // (and only while Settings › Agents › "Changed files after each reply" is on: off by default, lib/turn-changes-shown.ts)
   const cardOn = useTurnChangesShown();
-  const counted = cardOn && !live && !trace && lineStyle === "agents" && Boolean(seg.user);
+  const counted = cardOn && showFinishedDetails && lineStyle === "agents" && Boolean(seg.user);
   // the session's folder from the store, so the card follows it when it comes in after the transcript
   const cwd = useStore(() => (counted ? getSession(mid, sid)?.cwd : undefined));
   const changes = useMemo(() => (counted ? turnChanges(own, cwd) : null), [counted, own, cwd]);
   // the web pages the finished exchange used, in a Persona conversation and an Agent's alike (#9132)
-  const sourced = !live && !trace && Boolean(seg.user) && own.some(webStep);
+  const sourced = showFinishedDetails && Boolean(seg.user) && own.some(webStep);
   // what the finished exchange used, for its reply bar (#5426): the work summary's time when it has one summary
-  const usage = !live && !trace ? usageKey(seg.usage) : undefined;
+  const usage = showFinishedDetails ? usageKey(seg.usage) : undefined;
   const groups = usage ? nodes.filter((n) => n.kind === "group") : [];
   const usageMs = groups.length === 1 ? groups[0].durationMs : undefined;
   const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
   const [toolViewsPresent, setToolViewsPresent] = useState(false);
   // Standalone response fragments, pictures and tool views stay before the words that describe them.
-  const lastWork = nodes[cut - 1];
+  const lastWork = collaborationRoles ? nodes.findLast((n) => n.kind === "group") : nodes[cut - 1];
   const narrationInWork = workOpen && lastWork?.kind === "group" && lastWork.live && !images.length && !toolViewsPresent;
-  const switched = Boolean(seg.engineSwitch);
+  const engineSwitch = collaborationRoles ? seg.engineSwitch : legacyEngineSwitch(seg.engineSwitch);
+  const switched = Boolean(engineSwitch);
   const approvalResult = isApprovalResult(seg.user?.injected);
   const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViewCount) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViewCount, changes, sourced]);
   // Native browser find can still land on the raw words (content-visibility keeps them searchable); the observer then
@@ -668,12 +730,12 @@ export const SegmentView = memo(function SegmentView({
     const user = seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
     return [...user, ...own.flatMap((s) => s.kind === "tool" ? [toolChip(s.use), s.result?.text] : [s.item.text])].filter(Boolean).join("\n");
   }, [mounted, own, seg.user]);
+  // the model that wrote the finished reply: named for people, the provider's own name a tap away (#26534)
+  const replyModel = showFinishedDetails ? seg.replyModel : undefined;
   const latestAnswer = (latestItem || streaming !== undefined) && (
-    <Suspense key="latest-text" fallback={null}>
-      <LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid} lineId={resolvedLineId}
-        noCloseout={noCloseout || undefined} done={(!live && !busy) || undefined} cut={(!live && seg.cut) || undefined}
-        usage={usage} usageMs={usageMs} ttftMs={!live && !trace ? seg.ttftMs : undefined} />
-    </Suspense>
+    <LatestAnswer key="latest-text" item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid} lineId={resolvedLineId}
+      noCloseout={noCloseout || undefined} done={turnDone && !busy} cut={turnDone && seg.cut}
+      usage={usage} usageMs={usageMs} ttftMs={showFinishedDetails ? seg.ttftMs : undefined} replyModel={replyModel} />
   );
   const moveAnswer = latestAnswer && wasLive.current && typeof document !== "undefined";
   const internalReview = useMemo(() => (!trace ? parseInternalCardReview(seg.user) : null), [trace, seg.user]);
@@ -686,20 +748,26 @@ export const SegmentView = memo(function SegmentView({
   const segmentBody = (
     <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
-      {seg.engineSwitch && <EngineSwitchDivider sw={seg.engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
+      {engineSwitch && <EngineSwitchDivider sw={engineSwitch} id={seg.id} item={switchItem(seg)} mid={mid} sid={sid} />}
       {seg.user && (renderTraceInput?.(seg.user, mid, sid) ?? (
-          approvalResult || seg.user.injected?.kind === "extension_event"
+          approvalResult || seg.user.injected?.kind === "extension_event" && !seg.user.promotedRelay
           ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
-          : seg.user.source ? <SourceMessage msg={seg.user} mid={mid} sid={sid} />
+          : seg.user.source ? (
+            <Suspense fallback={<div aria-hidden="true" className={seg.user.promotedRelay ? "h-10" : "h-24"} />}>
+              <SourceMessage msg={seg.user} mid={mid} sid={sid} roleActivity={collaborationRoles && seg.user.source.kind === "supervision" ? {
+                live, failed: seg.cut === true, launcher: seg.engineSwitch?.to ?? launcher, model: seg.replyModel?.answered,
+              } : undefined} />
+            </Suspense>
+          )
           : seg.user.injected ? <InjectedHint msg={seg.user} mid={mid} sid={sid} />
-          : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} lineId={resolvedLineId} />} /></Suspense>
+          : seg.user.botmux ? <Suspense fallback={null}><BotmuxPart msg={seg.user} mid={mid} sid={sid} bubble={(m) => <UserBubble msg={m} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={!turnDone} />} /></Suspense>
           : seg.user.parts ? <MergedBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} />
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
-          : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} />))}
+          : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={!turnDone} />))}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
-      {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}
+      {seg.modelChange?.refusal && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
       <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade liveAnswerTarget={moveAnswer && narrationInWork ? workAnswer : undefined} />
       {liveRow}
@@ -712,6 +780,8 @@ export const SegmentView = memo(function SegmentView({
           <LiveAnswerPosition target={narrationInWork ? workAnswer : replyAnswer}>{latestAnswer}</LiveAnswerPosition>
         </>
       ) : latestAnswer}
+      {/* the model that wrote the reply, under its words (Answer) or, with no words, under its work (#26534) */}
+      {replyModel && !latestAnswer && <ReplyModelLabel model={replyModel} />}
       {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}
       {sourced && <Suspense key="turn-sources" fallback={null}><TurnSources steps={own} /></Suspense>}
       {changes && <LazyTurnChanges key="turn-changes" changes={changes} mid={mid} sid={sid} cwd={cwd} />}
@@ -726,7 +796,7 @@ export const SegmentView = memo(function SegmentView({
               className="flex w-full min-w-0 items-center gap-2 text-label text-ink-2 transition-colors hover:text-ink">
               <Icon name="eye" size={13} stroke={2} className="shrink-0 text-ink-3" />
               <span className="min-w-0 flex-1 truncate">
-                {t(live ? "chat-delegate.review_turn_live" : "chat-delegate.review_turn_done", { source: internalReview.source })}
+                {t(turnDone ? "chat-delegate.review_turn_done" : "chat-delegate.review_turn_live", { source: internalReview.source })}
               </span>
             </DisclosureHeader>
             <DisclosureBody open={reviewOpen} lazy className="mt-2.5 flex flex-col gap-3.5 border-t border-line pt-2.5">{segmentBody}</DisclosureBody>

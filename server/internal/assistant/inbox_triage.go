@@ -11,6 +11,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -27,7 +30,14 @@ const triageConcurrency = 4
 // TestInboxFallbackIsRetried); one given with no model or a held connection stays.
 // 1: "Needs you" is only what is aimed at the owner; pushes, alerts, chatter, @all notices and requests to others or to
 // bots are FYI (#7986).
-const inboxTriageRev = 1
+// 2: the rule fallback stops over-calling action: a Lark group mention needs an actual @me (not merely @all, and not a
+// mention kind with no @me flag at all) to be Needs you, and a doc notice is Needs you only when it is a mention of the
+// owner (a reply, a comment or a share falls back to FYI, since the owner may not even be the one being asked).
+// 3: tiers.md narrows "continuing a conversation" and "an @ in the body" to what actually names the owner (absent that,
+// default FYI), and narrows the "when unsure" default itself to needing a specific person waiting on a specific thing;
+// a plain card @ or bot @ in a lark-cli group (not a role-labeled card) now only sorts through the model, and an event
+// with nothing else to go on (fallbackEventTier) defaults to FYI instead of Needs you.
+const inboxTriageRev = 3
 
 // retriagePerPass is how many stale items one triage pass sorts again, besides the items with new content (which it
 // keeps waiting no longer than a couple of model calls). Rule-tiered items (RuleOf) get as many of their own.
@@ -360,13 +370,21 @@ func (b *inboxBook) ruleTier(it *InboxItem) string {
 	}
 	switch it.Kind {
 	case KindMention:
-		// An @all without an @me is an announcement: worth knowing, not waiting on me.
-		if it.Lark != nil && it.Lark.AtAll && !it.Lark.AtMe {
-			return TierFYI
+		// Only an unread @me (not only @all, and not merely a name mentioned somewhere in the body) is aimed at me.
+		if it.Lark != nil && it.Lark.AtMe {
+			return TierAction
 		}
+		return TierFYI
+	case KindDM:
 		return TierAction
-	case KindDM, KindDoc:
-		return TierAction
+	case KindDoc:
+		// mention: someone @ed me in the document. comment/reply/share and anything unlabeled may not be about me
+		// at all (the doc may not even involve me) — see docs/assistant/inbox.md "Docs: mentions in sheets, bases,
+		// and documents".
+		if it.Doc != nil && it.Doc.Notice == "mention" {
+			return TierAction
+		}
+		return TierFYI
 	case KindMoment: // an @ asks for me; a comment or a reply is mostly chatter
 		if it.Moment != nil && strings.HasPrefix(it.Moment.Notice, "atIn") {
 			return TierAction
@@ -382,13 +400,54 @@ func (b *inboxBook) ruleTier(it *InboxItem) string {
 	return TierNoise
 }
 
-// triagePromptItem separates the latest Lark DM for triage and the no-write preview.
+// triagePromptItem separates the newest message from the older conversation
+// context the triage model sees. The larkcli DM path keeps its established
+// bare-preview boundary (#9124, pinned by goldens); other connector chat items
+// (the larkx chat connector, iMessage, …) bundle earlier history in Context while
+// Preview/Sender name only the newest message, so they get the same Latest
+// boundary with the newest sender prefixed (#25957). Non-chat kinds (bot, doc,
+// moment) and items without a bundled history keep the flat rendering.
 func (b *inboxBook) triagePromptItem(it *InboxItem, language string) prompts.InboxItem {
 	p := b.promptItemIn(it, language)
-	if it.Connector != nil && it.Source == "larkcli" && it.Kind == KindDM {
+	if it.Connector == nil {
+		return p
+	}
+	switch {
+	case it.Source == "larkcli" && it.Kind == KindDM:
 		p.Latest = it.Preview
+	case it.Source != "larkcli" && isConnectorChatKind(it.Kind) && strings.TrimSpace(it.Context) != "":
+		p.Latest = triageConnectorLatestLine(it)
 	}
 	return p
+}
+
+// isConnectorChatKind reports whether a connector item is a person-to-person or
+// group chat whose Context can bundle earlier messages around the newest one.
+func isConnectorChatKind(kind string) bool {
+	switch kind {
+	case KindDM, KindGroup, KindMention:
+		return true
+	default:
+		return false
+	}
+}
+
+// triageConnectorLatestLine renders the newest-message boundary for a non-larkcli
+// connector chat: the item's Preview is the newest message text and Sender is its
+// author (the connector fills both from the latest batch message). Prefix the
+// sender so the model can attribute the current turn separately from the older
+// lines in Context. The preview is already one-line/clipped at ingestion; the
+// rune cap is a defensive bound for connectors that send longer fields.
+func triageConnectorLatestLine(it *InboxItem) string {
+	preview := strings.TrimSpace(oneLine(it.Preview))
+	if preview == "" {
+		return ""
+	}
+	sender := strings.TrimSpace(oneLine(it.Sender))
+	if sender != "" && !strings.HasPrefix(preview, sender) {
+		return clipRunesTo(sender+": "+preview, 400)
+	}
+	return clipRunesTo(preview, 400)
 }
 
 func (b *inboxBook) promptItem(it *InboxItem) prompts.InboxItem {
@@ -400,6 +459,15 @@ func (b *inboxBook) promptItemIn(it *InboxItem, language string) prompts.InboxIt
 	if it.Connector != nil {
 		p.Source = it.Source
 		p.Described = b.kindWords(it.Source, it.Kind)
+	}
+	if it.Doc != nil {
+		p.DocNotice = it.Doc.Notice
+	}
+	if it.Lark != nil {
+		p.AtMe, p.AtAll = it.Lark.AtMe, it.Lark.AtAll
+	}
+	if it.Moment != nil {
+		p.MomentNotice = it.Moment.Notice
 	}
 	return p
 }
@@ -418,6 +486,7 @@ type onDemandDraftAuthorization struct {
 	conversation   string
 	textAuthorized bool
 	textPolicy     *InboxReplyPolicySnapshot
+	card           proto.ToneCardRef // the tone card the draft is written with (#28985)
 }
 
 // draftReply writes a reply to an inbox item in the user's voice (optionally following their instruction).
@@ -464,7 +533,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	b.mu.Lock()
 	it, ok = b.items[id]
 	var item prompts.InboxItem
-	var styleTarget ownerStyleTarget
+	var styleTarget ownerstyle.Target
 	var authorization onDemandDraftAuthorization
 	var policyItem replyPolicyItemData
 	var existingSnap *InboxReplyPolicySnapshot
@@ -498,6 +567,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 		}
 		item = b.promptItemIn(it, language)
 		styleTarget = b.ownerStyleTargetLocked(it)
+		styleTarget.TargetLang = outboundvoice.InferTargetLang(it.Context, it.Summary, it.Title, instruction)
 		if policy.enabled {
 			policyItem = snapshotItemForReplyPolicyLocked(it)
 			existingSnap = cloneReplyPolicySnapshot(it.ReplyPolicy)
@@ -513,23 +583,24 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 		}
 	}
 	extContext, neverQuote := s.inboxExtensionContext(ctx)
+	// Always re-read fresh Visibility config right before extracting style samples / cold-start profile / tone card
+	// (avoiding TOCTOU across earlier reply-policy classification LLM calls).
+	style := s.ownerstyle().GuidanceForTarget(ctx, styleTarget, nil, false)
+	authorization.card = style.Tone
 	// About me as the user last edited it in the app, else the config file's (notes), as the main chat has it.
-	d := prompts.InboxDraft{Owner: hello.Owner, Notes: s.notes(ctx), Language: answerLanguage(hello.Locale), Context: extContext}
+	d := prompts.InboxDraft{Owner: hello.Owner, Notes: s.notes(ctx), Language: answerLanguage(hello.Locale), Context: extContext, ToneCard: style.Card}
 	draftIn := prompts.InboxDraftInput{Language: language, Item: item, Instruction: strings.TrimSpace(instruction)}
 	memoryQuery := prompts.RenderInboxDraftInput(draftIn)
-	// Always re-read fresh Visibility config right before extracting style samples / cold-start profile
-	// (avoiding TOCTOU across earlier reply-policy classification LLM calls).
-	style := s.ownerStyleGuidanceForTarget(ctx, styleTarget, nil, false)
 	input := memoryQuery
-	if !style.empty() {
+	if !style.Empty() {
 		if len(style.Samples) > 0 {
-			styleTag := newOwnerStyleTag(style.Samples, style.Profile)
+			styleTag := ownerstyle.NewTag(style.Samples, style.Profile)
 			d.OwnerStyleTag = styleTag
 			draftIn.OwnerStyleSamples = style.Samples
 			draftIn.OwnerStyleTag = styleTag
 		}
 		if style.Profile != "" {
-			profileTag := newOwnerStyleProfileTag(d.OwnerStyleTag, style.Samples, style.Profile)
+			profileTag := ownerstyle.NewProfileTag(d.OwnerStyleTag, style.Samples, style.Profile)
 			d.OwnerStyleProfileTag = profileTag
 			draftIn.OwnerStyleProfile = style.Profile
 			draftIn.OwnerStyleProfileTag = profileTag
@@ -542,7 +613,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	// A draft that repeats a sentence an extension marked never to quote (what it keeps about people: evaluations,
 	// guesses) is written again once, told so; if that one repeats one too, there is no draft (extension_context.go).
 	for {
-		text, err := s.inboxModelComplete(cctx, purposeDraft, prompts.RenderInboxDraft(d), input, 1024)
+		text, err := s.inboxModelComplete(cctx, purposeDraft, prompts.RenderInboxDraft(d), input, 4096)
 		if err != nil {
 			return "", err
 		}
@@ -609,6 +680,33 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 	}
 }
 
+// sentDraft is the model's draft a reply sends: its message card's, else one POST /draft handed (ReplyDraft, #28305),
+// with the tone card it was written with: a card's draft is the item's reply suggestion's while it is the same text.
+func (s *Service) sentDraft(ctx context.Context, id, card, text string) *outboundvoice.SentDraft {
+	var body MessageCard
+	if card != "" {
+		if c, err := s.feedItem(ctx, card); err != nil || c == nil || c.Ref != id || json.Unmarshal(c.Body, &body) != nil {
+			return nil
+		}
+	}
+	var drafts []outboundvoice.ModelDraft
+	s.inbox.mu.Lock()
+	if it := s.inbox.items[id]; it != nil {
+		drafts = replyModelDrafts(it)
+	}
+	s.inbox.mu.Unlock()
+	return outboundvoice.ReplyDraft(card != "", body.Draft, drafts, text)
+}
+
+// replyModelDrafts are the model's texts a plain reply to it may send (#28305): its reply suggestion as the reply box
+// shows it (old clients' agent.draft too), then the drafts POST /draft handed the composer. Under b.mu.
+func replyModelDrafts(it *InboxItem) []outboundvoice.ModelDraft {
+	if g := currentSuggestion(it); g != nil && g.Kind == SuggestReply && !g.Handback {
+		return outboundvoice.ReplyBoxDrafts(g.Text, g.Owner, g.ToneCard, it.HandedDrafts, it.HandedCards)
+	}
+	return outboundvoice.ReplyBoxDrafts("", nil, proto.ToneCardRef{}, it.HandedDrafts, it.HandedCards)
+}
+
 // finishOnDemandDraft keeps the legacy transient result only while the item remains outside reply-policy scope. Inside
 // scope, the exact same text becomes a normal reply suggestion and old-App mirror; direct /reply and workbench sends then
 // traverse edit veto, snapshot authorization and send-once instead of mistaking model output for owner-authored text.
@@ -633,7 +731,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 	if !applies && !authorization.applied {
 		// A legacy transient draft took no authorization snapshot. Unrelated triage/read updates during generation must
 		// not turn the old, policy-disabled endpoint into a stale-suggestion failure.
+		it.HandedDrafts, it.HandedCards = outboundvoice.HandDraftWith(it.HandedDrafts, it.HandedCards, text, authorization.card) // a "Send" of it is the model's in the ledger (#28305)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	if !bytes.Equal(authorization.before, itemState(it)) {
@@ -648,7 +748,9 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		return "", errReplyPolicyDenied
 	}
 	if !applies {
+		it.HandedDrafts, it.HandedCards = outboundvoice.HandDraftWith(it.HandedDrafts, it.HandedCards, text, authorization.card)
 		b.mu.Unlock()
+		s.saveInbox(ctx, []*InboxItem{it})
 		return text, nil
 	}
 	legacyPolicy := legacyReplyPolicyConfig(cfg.ReplyPolicy)
@@ -688,8 +790,10 @@ func (s *Service) finishOnDemandDraft(ctx context.Context, id, text string, auth
 		nextSeq = max(nextSeq, 1)
 	}
 	now := time.Now().UTC()
+	wireLint, rawLint := outboundvoice.LintInboxReplyReports(outboundVoiceGateMode(s, ctx), text, it.Context, authorization.instruction)
 	g := &InboxSuggestion{Version: nextSeq + 1, Kind: SuggestReply, Text: text, At: now,
-		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: true, ReplyPublicationPending: true}
+		SourceOf: suggestionReplyTarget(it), MailTarget: mailTarget(*it), OnDemand: true, ReplyPublicationPending: true,
+		LintReport: wireLint, TelemetryLintReport: rawLint, ToneCard: authorization.card}
 	if it.Agent != nil {
 		g.Owner = &SessionRef{MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 	}
@@ -1092,28 +1196,7 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 				legacyMirrorVersion, legacyMirrorText = g.Version, g.Text
 			}
 		}
-		c = *it
-		if it.Lark != nil { // collection rewrites these fields while the reply is out
-			l := *it.Lark
-			c.Lark = &l
-		}
-		if it.Mail != nil {
-			m := *it.Mail
-			m.UIDs = append([]uint32(nil), it.Mail.UIDs...)
-			c.Mail = &m
-		}
-		if it.Doc != nil {
-			d := *it.Doc
-			c.Doc = &d
-		}
-		if it.Moment != nil {
-			m := *it.Moment
-			c.Moment = &m
-		}
-		if it.Connector != nil {
-			k := *it.Connector
-			c.Connector = &k
-		}
+		c = it.sourceCopy() // collection rewrites the source fields while the reply is out
 	}
 	b.mu.Unlock()
 	if !ok {
@@ -1282,6 +1365,7 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 		out := it.listed()
 		b.mu.Unlock()
 		s.markCardsSent(ctx, id, now, text, true)
+		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerReplied)
 		return out, nil
 	}
 	var loc *time.Location
@@ -1328,6 +1412,7 @@ func (s *Service) replyInboxDoFull(ctx context.Context, id, text, clientID strin
 	}
 	// The item's cards in the assistant's conversations show it sent, wherever it was sent from.
 	s.markCardsSent(ctx, id, now, text, true)
+	settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerReplied)
 	return out, nil
 }
 
@@ -1358,7 +1443,7 @@ func (s *Service) replyMail(ctx context.Context, r inboxReplyReq) (bool, error) 
 	var sent assistantwire.InboxSent
 	err := s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
 		err := s.appCall(ctx, AppInbox, inboxReplyMail, map[string]any{"account_id": m.AccountID, "uid": m.UIDs[len(m.UIDs)-1],
-			"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID}, &sent)
+			"mailbox": m.Mailbox, "text": r.text, "send_id": r.sendID, "draft": inboxDraftSent(ctx)}, &sent)
 		noteOutboundReadback(ctx, sent.Already)
 		return err
 	})

@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,12 +64,17 @@ var (
 )
 
 type agyUsageProbe struct {
-	next time.Time
+	next   time.Time
+	failed bool
 }
 
 type agyUsageLauncher struct {
 	name string
 	path string
+}
+
+func agyWrapperStateKey(launcher agyUsageLauncher) string {
+	return launcher.name + "\x00" + launcher.path
 }
 
 // isAgyWrapperLauncher: a per-account agy wrapper the usage poller asks through `<launcher> usage --json` or
@@ -96,8 +103,17 @@ func (n *Node) agyUsageLaunchers(ctx context.Context) []proto.Launcher {
 	return nil
 }
 
-// collectAgyWrapperUsage polls due wrappers outside the usage lock. Empty or failed reads back off and retain the last sample.
-func (n *Node) collectAgyWrapperUsage(ctx context.Context, previous map[string]agyUsageProbe, found map[string]proto.UsageNodeAccount) map[string]agyUsageProbe {
+// collectAgyWrapperUsage polls due wrappers outside the usage lock. Empty or failed reads back off, invalidate cached
+// wrapper identity, and retain the last sample. Manual refreshes bypass interval/backoff throttling and re-verify
+// wrapper identities via ACP GetUserStatus. Scheduled rounds that observe distinct Antigravity AccountKeys sharing
+// identical non-empty timed window ResetsAt values (to the second) run at most one bounded ACP recheck pass.
+func (n *Node) collectAgyWrapperUsage(
+	ctx context.Context,
+	previous map[string]agyUsageProbe,
+	existing map[string]proto.UsageNodeAccount,
+	found map[string]proto.UsageNodeAccount,
+	mode usageRefreshMode,
+) map[string]agyUsageProbe {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -106,50 +122,212 @@ func (n *Node) collectAgyWrapperUsage(ctx context.Context, previous map[string]a
 		return nil
 	}
 	launcherCache.Lock()
-	scripts := launcherCache.scripts
+	scripts := maps.Clone(launcherCache.scripts)
 	launcherCache.Unlock()
 
+	force := mode == usageRefreshManual
 	now := agyUsageNow()
-	updates := make(map[string]agyUsageProbe)
-	var mu sync.Mutex
-	var probes errgroup.Group
-	probes.SetLimit(agyUsageParallel)
+	allWrappers := make(map[string]agyUsageLauncher)
+	var due []agyUsageLauncher
 	for _, l := range launchers {
-		if ctx.Err() != nil {
-			break
-		}
-		if !isAgyWrapperLauncher(l) || now.Before(previous[l.Name].next) {
+		if !isAgyWrapperLauncher(l) {
 			continue
 		}
 		target := agyUsageLauncher{name: l.Name}
 		if l.Source == "path" {
 			target.path = scripts[l.Name]
 		}
-		probes.Go(func() error {
+		sourceKey := proto.AgyLauncherUsageSource(target.name)
+		if _, seen := allWrappers[sourceKey]; seen {
+			continue
+		}
+		allWrappers[sourceKey] = target
+		if !force && now.Before(previous[l.Name].next) {
+			continue
+		}
+		due = append(due, target)
+	}
+	if len(due) == 0 || ctx.Err() != nil {
+		return nil
+	}
+
+	updates := make(map[string]agyUsageProbe)
+	failedSources := make(map[string]bool)
+	var mu sync.Mutex
+	probeTargets := func(targets []agyUsageLauncher, forceIdentity bool) {
+		var probes errgroup.Group
+		probes.SetLimit(agyUsageParallel)
+		for _, target := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			target := target
+			probes.Go(func() error {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if forceIdentity || previous[target.name].failed {
+					agyWrapperState.invalidateIdentity(agyWrapperStateKey(target))
+				}
+				started := agyUsageNow()
+				probeCtx, cancel := context.WithTimeout(ctx, agyUsageProbeTimeout)
+				defer cancel()
+				account := agyUsageProbeFunc(probeCtx, target)
+				if ctx.Err() != nil {
+					return nil
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				sourceKey := proto.AgyLauncherUsageSource(target.name)
+				if probeCtx.Err() != nil || len(account.Windows) == 0 {
+					agyWrapperState.invalidateIdentity(agyWrapperStateKey(target))
+					updates[target.name] = agyUsageProbe{next: started.Add(agyUsageErrorBackoff), failed: true}
+					failedSources[sourceKey] = true
+					delete(found, sourceKey)
+					return nil
+				}
+				updates[target.name] = agyUsageProbe{next: started.Add(agyUsageMinInterval)}
+				delete(failedSources, sourceKey)
+				account.SourceKey = sourceKey
+				account.Launchers = []string{target.name}
+				found[sourceKey] = account
+				return nil
+			})
+		}
+		_ = probes.Wait()
+	}
+
+	probeTargets(due, force)
+	if ctx.Err() != nil {
+		return nil
+	}
+	if !force {
+		if colliding := collidingAgyWrapperTargets(existing, found, allWrappers, failedSources, agyUsageNow()); len(colliding) > 0 {
+			probeTargets(colliding, true)
 			if ctx.Err() != nil {
 				return nil
 			}
-			started := agyUsageNow()
-			probeCtx, cancel := context.WithTimeout(ctx, agyUsageProbeTimeout)
-			defer cancel()
-			account := agyUsageProbeFunc(probeCtx, target)
-			if ctx.Err() != nil {
-				return nil
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if probeCtx.Err() != nil || len(account.Windows) == 0 {
-				updates[target.name] = agyUsageProbe{next: started.Add(agyUsageErrorBackoff)}
-				return nil
-			}
-			updates[target.name] = agyUsageProbe{next: started.Add(agyUsageMinInterval)}
-			account.SourceKey = proto.AgyLauncherUsageSource(target.name)
-			found[account.SourceKey] = account
-			return nil
+		}
+	}
+	return updates
+}
+
+type agyTimedReset struct {
+	minutes int
+	model   string
+	reset   int64
+}
+
+// agyTimedResetSignature canonicalizes the non-empty, non-expired timed windows (exact to the second) of an
+// Antigravity sample. Open/full windows without a ResetsAt timestamp are excluded so two idle full accounts never
+// look like a cross-account collision.
+func agyTimedResetSignature(windows []proto.UsageWindow, now time.Time) (string, bool) {
+	var timed []agyTimedReset
+	for _, w := range windows {
+		if w.ResetsAt == nil || !w.ResetsAt.After(now) {
+			continue
+		}
+		timed = append(timed, agyTimedReset{
+			minutes: w.WindowMinutes,
+			model:   strings.ToLower(strings.TrimSpace(w.Model)),
+			reset:   w.ResetsAt.UTC().Unix(),
 		})
 	}
-	_ = probes.Wait()
-	return updates
+	if len(timed) == 0 {
+		return "", false
+	}
+	slices.SortFunc(timed, func(a, b agyTimedReset) int {
+		if c := cmp.Compare(a.minutes, b.minutes); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.model, b.model); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.reset, b.reset)
+	})
+	var b strings.Builder
+	for i, t := range timed {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(strconv.Itoa(t.minutes))
+		b.WriteByte('\x00')
+		b.WriteString(t.model)
+		b.WriteByte('\x00')
+		b.WriteString(strconv.FormatInt(t.reset, 10))
+	}
+	return b.String(), true
+}
+
+// collidingAgyWrapperTargets finds wrapper launchers participating in a same-host Antigravity timed-reset collision
+// where at least two distinct non-empty AccountKeys share the exact same timed window ResetsAt signature and at least
+// one colliding sample was collected in this round.
+func collidingAgyWrapperTargets(
+	existing, found map[string]proto.UsageNodeAccount,
+	wrappers map[string]agyUsageLauncher,
+	failedSources map[string]bool,
+	now time.Time,
+) []agyUsageLauncher {
+	merged := make(map[string]proto.UsageNodeAccount, len(existing)+len(found))
+	for source, account := range existing {
+		if !isAgyUsageProvider(account.Provider) || now.Sub(account.SampledAt) > usageWindowsMaxAge {
+			continue
+		}
+		merged[source] = account
+	}
+	for source, account := range found {
+		if !isAgyUsageProvider(account.Provider) {
+			continue
+		}
+		merged[source] = account
+	}
+
+	type sigGroup struct {
+		accountKeys map[string]struct{}
+		sources     []string
+		hasFound    bool
+	}
+	groups := make(map[string]*sigGroup)
+	for source, account := range merged {
+		if account.AccountKey == "" {
+			continue
+		}
+		sig, ok := agyTimedResetSignature(account.Windows, now)
+		if !ok {
+			continue
+		}
+		g := groups[sig]
+		if g == nil {
+			g = &sigGroup{accountKeys: make(map[string]struct{})}
+			groups[sig] = g
+		}
+		g.accountKeys[account.AccountKey] = struct{}{}
+		g.sources = append(g.sources, source)
+		if _, inFound := found[source]; inFound {
+			g.hasFound = true
+		}
+	}
+
+	var out []agyUsageLauncher
+	seen := make(map[string]bool)
+	for _, g := range groups {
+		if len(g.accountKeys) < 2 || !g.hasFound {
+			continue
+		}
+		for _, source := range g.sources {
+			if seen[source] || failedSources[source] {
+				continue
+			}
+			target, ok := wrappers[source]
+			if !ok {
+				continue
+			}
+			seen[source] = true
+			out = append(out, target)
+		}
+	}
+	slices.SortFunc(out, func(a, b agyUsageLauncher) int { return cmp.Compare(a.name, b.name) })
+	return out
 }
 
 func isAgyUsageProvider(provider string) bool {
@@ -213,7 +391,7 @@ func hasBuiltinAgyNamedOrKeyedEntry(accounts map[string]proto.UsageNodeAccount) 
 		if strings.HasPrefix(k, prefix) {
 			return true
 		}
-		if k == base && !strings.EqualFold(strings.TrimSpace(existing.Name), "Antigravity") {
+		if k == base && agyUsageLabel(existing.UsageAccount) != "" {
 			return true
 		}
 	}
@@ -228,8 +406,66 @@ func invalidateAgyIdentityCache() {
 	agyIdentityCache.mu.Unlock()
 }
 
+func isBuiltinAgyRuntimeSource(source string) bool {
+	return source == "runtime:"+agyRuntimeID || strings.HasPrefix(source, "runtime:"+agyRuntimeID+":")
+}
+
+func mergeUsageLaunchers(existing, extra []string) []string {
+	var out []string
+	add := func(items []string) {
+		for _, raw := range items {
+			name := strings.TrimSpace(raw)
+			if name != "" && !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+	}
+	add(existing)
+	add(extra)
+	slices.Sort(out)
+	return out
+}
+
+func agySampleLaunchers(source string, account proto.UsageNodeAccount) []string {
+	if isBuiltinAgyRuntimeSource(source) {
+		return mergeUsageLaunchers(account.Launchers, []string{agyAgent})
+	}
+	return mergeUsageLaunchers(nil, account.Launchers)
+}
+
+func (n *Node) backfillAgyWrapperLaunchers(view map[string]proto.UsageNodeAccount) {
+	need := false
+	for source, account := range view {
+		if strings.HasPrefix(source, agyUsagePrefix) && len(account.Launchers) == 0 {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	bySource := make(map[string]string)
+	for _, l := range n.cachedLaunchers() {
+		if !isAgyWrapperLauncher(l) {
+			continue
+		}
+		source := proto.AgyLauncherUsageSource(l.Name)
+		if _, exists := bySource[source]; !exists {
+			bySource[source] = l.Name
+		}
+	}
+	for source, account := range view {
+		if strings.HasPrefix(source, agyUsagePrefix) && len(account.Launchers) == 0 {
+			if name := bySource[source]; name != "" {
+				account.Launchers = []string{name}
+				view[source] = account
+			}
+		}
+	}
+}
+
 // dedupeAgyUsage keeps the newest sample per account, using an unambiguous email when a key is missing.
-// A tied runtime sample wins.
+// A tied runtime sample wins. Launchers from deduplicated sources are preserved on the surviving sample.
 func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 	isAgySample := func(source string, account proto.UsageNodeAccount) bool {
 		return isAgyUsageProvider(account.Provider) &&
@@ -240,7 +476,7 @@ func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 		if !isAgySample(source, account) || account.AccountKey == "" {
 			continue
 		}
-		if email := agyUsageEmail(account.Name); email != "" {
+		if email := agyUsageEmail(cmp.Or(account.AccountLabel, account.Name)); email != "" {
 			if key, seen := emailKeys[email]; seen && key != account.AccountKey {
 				emailKeys[email] = "" // The email cannot identify a unique keyed account.
 			} else {
@@ -254,9 +490,11 @@ func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 		if !isAgySample(source, account) {
 			continue
 		}
+		account.Launchers = agySampleLaunchers(source, account)
+		accounts[source] = account
 		group := "key:" + account.AccountKey
 		if account.AccountKey == "" {
-			email := agyUsageEmail(account.Name)
+			email := agyUsageEmail(cmp.Or(account.AccountLabel, account.Name))
 			key, seen := emailKeys[email]
 			if email == "" || seen && key == "" {
 				continue
@@ -274,11 +512,17 @@ func dedupeAgyUsage(accounts map[string]proto.UsageNodeAccount) {
 			latest[group] = source
 			continue
 		}
-		order := account.SampledAt.Compare(accounts[previous].SampledAt)
+		prevAccount := accounts[previous]
+		mergedLaunchers := mergeUsageLaunchers(account.Launchers, prevAccount.Launchers)
+		order := account.SampledAt.Compare(prevAccount.SampledAt)
 		if order > 0 || order == 0 && source > previous {
+			account.Launchers = mergedLaunchers
+			accounts[source] = account
 			delete(accounts, previous)
 			latest[group] = source
 		} else {
+			prevAccount.Launchers = mergedLaunchers
+			accounts[previous] = prevAccount
 			delete(accounts, source)
 		}
 	}
@@ -302,43 +546,57 @@ func agyUsageEmail(name string) string {
 // not know the subcommand is remembered for agyUsageCLIRetry and read through ACP alone, so an old agy runs one
 // process per round, not two.
 func probeAgyWrapperUsage(ctx context.Context, launcher agyUsageLauncher) proto.UsageNodeAccount {
-	key := launcher.name + "\x00" + launcher.path
+	key := agyWrapperStateKey(launcher)
 	id, idFresh := agyWrapperState.identity(key, agyUsageNow())
 	cli := agyWrapperState.cliSupported(key, agyUsageNow())
 	if cli && idFresh {
 		account, result := agyUsageCLIProbe(ctx, launcher)
 		switch result {
 		case agyUsageCLIRead:
+			if len(account.Windows) == 0 {
+				agyWrapperState.invalidateIdentity(key)
+				return account
+			}
 			return withAgyWrapperIdentity(account, id)
 		case agyUsageCLIUnsupported:
 			agyWrapperState.markCLIUnsupported(key, agyUsageNow())
 		}
 		if ctx.Err() != nil {
+			agyWrapperState.invalidateIdentity(key)
 			return proto.UsageNodeAccount{}
 		}
 		cli = false // Tried this round: fall back to the ACP worker.
 	}
 	account, id, ok := agyUsageACPProbe(ctx, launcher)
 	if ctx.Err() != nil {
+		agyWrapperState.invalidateIdentity(key)
 		return proto.UsageNodeAccount{}
 	}
 	if len(account.Windows) > 0 {
 		agyWrapperState.storeIdentity(key, id, ok, agyUsageNow())
 		return account
 	}
-	// The ACP worker gave no quota. A failed identity read waits agyWrapperIdentityRetry before another ACP start, so
-	// an agy whose ACP worker keeps failing is read through the subcommand until then.
-	agyWrapperState.storeIdentity(key, agyUserIdentity{}, false, agyUsageNow())
 	if !cli {
+		agyWrapperState.invalidateIdentity(key)
 		return account
 	}
 	cliAccount, result := agyUsageCLIProbe(ctx, launcher)
+	if ctx.Err() != nil {
+		agyWrapperState.invalidateIdentity(key)
+		return proto.UsageNodeAccount{}
+	}
 	switch result {
 	case agyUsageCLIRead:
-		return cliAccount
+		if len(cliAccount.Windows) > 0 {
+			// The ACP worker gave no quota while the subcommand succeeded. Wait agyWrapperIdentityRetry before
+			// another ACP start so an agy whose ACP worker keeps failing still reports quota meanwhile.
+			agyWrapperState.storeIdentity(key, agyUserIdentity{}, false, agyUsageNow())
+			return cliAccount
+		}
 	case agyUsageCLIUnsupported:
 		agyWrapperState.markCLIUnsupported(key, agyUsageNow())
 	}
+	agyWrapperState.invalidateIdentity(key)
 	return account
 }
 
@@ -346,7 +604,8 @@ func withAgyWrapperIdentity(account proto.UsageNodeAccount, id agyUserIdentity) 
 	if len(account.Windows) == 0 {
 		return account
 	}
-	account.Name = cmp.Or(id.name, "Antigravity")
+	account.Name = cmp.Or(id.plan, "Antigravity")
+	account.AccountLabel = id.name
 	account.Plan = id.plan
 	account.AccountKey = id.accountKey
 	return account
@@ -408,6 +667,12 @@ func (m *agyWrapperMemory) storeIdentity(key string, id agyUserIdentity, ok bool
 		id = agyUserIdentity{}
 	}
 	m.ids[key] = agyWrapperIdentityEntry{value: id, ok: ok, at: now}
+}
+
+func (m *agyWrapperMemory) invalidateIdentity(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.ids, key)
 }
 
 func (m *agyWrapperMemory) cliSupported(key string, now time.Time) bool {
@@ -633,7 +898,7 @@ func probeAgyWrapperUsageACP(ctx context.Context, launcher agyUsageLauncher) (pr
 	}
 	return proto.UsageNodeAccount{
 		UsageAccount: proto.UsageAccount{
-			Provider: agyAgent, Name: cmp.Or(id.name, "Antigravity"), Plan: id.plan,
+			Provider: agyAgent, Name: cmp.Or(id.plan, "Antigravity"), Plan: id.plan, AccountLabel: id.name,
 			SampledAt: sampledAt, Windows: windows,
 		},
 		AccountKey: id.accountKey,
@@ -884,11 +1149,11 @@ func enrichLegacyAgyUsage(a *proto.UsageAccount, accountKey *string, now time.Ti
 	if !isAgyUsageProvider(a.Provider) || *accountKey != "" {
 		return false
 	}
-	if email := agyUsageEmail(a.Name); email != "" {
+	if email := agyUsageEmail(agyUsageLabel(*a)); email != "" {
 		*accountKey = agyAccountKey(email)
 		return false
 	}
-	if !strings.EqualFold(strings.TrimSpace(a.Name), "Antigravity") {
+	if agyUsageLabel(*a) != "" {
 		return false
 	}
 	id, ok := cachedAgyUserStatus(now)
@@ -1086,4 +1351,23 @@ func cleanAgyText(s string, maxBytes int) string {
 		n = i + w
 	}
 	return strings.TrimSpace(cleaned[:n])
+}
+
+// Older companions used the account label as the title. Keep that metadata without changing identity keys.
+func normalizeAgyUsageTitle(a *proto.UsageAccount) {
+	if !isAgyUsageProvider(a.Provider) {
+		return
+	}
+	a.AccountLabel = cleanAgyText(agyUsageLabel(*a), 128)
+	a.Name = cmp.Or(a.Plan, "Antigravity")
+}
+
+func agyUsageLabel(a proto.UsageAccount) string {
+	if a.AccountLabel != "" {
+		return a.AccountLabel
+	}
+	if a.Name == a.Plan || strings.EqualFold(strings.TrimSpace(a.Name), "Antigravity") {
+		return ""
+	}
+	return a.Name
 }

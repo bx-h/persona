@@ -236,8 +236,9 @@ func agentArchiveBusy(s proto.Session) bool {
 	}
 	// Awaiting the user's reply (a finished turn that ends with a question, #5096) is not busy: the agent is idle,
 	// and the user archiving it is the reply. "Delete chat" took those too, and archive replaces it.
-	return s.Starting || s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked ||
-		s.State == proto.StateWorking || s.State == proto.StateNeedsYou || s.BackgroundWorking ||
+	unanswerable := s.IsUnanswerableClaudeBg()
+	return s.Starting || s.Status == proto.StatusWorking || s.State == proto.StateWorking ||
+		(!unanswerable && (s.Status == proto.StatusBlocked || s.State == proto.StateNeedsYou)) || s.BackgroundWorking ||
 		s.BackgroundWaiting || s.PendingInteractions > 0 || len(s.Background) > 0
 }
 
@@ -637,10 +638,10 @@ func (svc *Service) decorated(machine string) []proto.Session {
 	return svc.withoutHubDeleted(machine, list)
 }
 
-// decoratedInto is decorated with the machine's rows copied into buf's array instead of a new one (liveLoop's own
-// list of the machine from its last round, fleetInputsInto). The node's rows overwrite the array's whole before they
-// are decorated. If the read fails, omit the machine from this round without replacing its marks or fold with an
-// empty inventory. A later round reads it again, using the same buffer.
+// decoratedInto is decorated with the machine's rows copied into buf's array instead of a new one (the live loop's
+// own list of the machine from its last round, fleetlive's fleetInputsInto). The node's rows overwrite the array's
+// whole before they are decorated. If the read fails, omit the machine from this round without replacing its marks
+// or fold with an empty inventory. A later round reads it again, using the same buffer.
 func (svc *Service) decoratedInto(machine string, buf []proto.Session) []proto.Session {
 	mark := svc.archiveMark() // before the list is read, as archivedInventory
 	if buf == nil {

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -207,16 +208,17 @@ type HealthStore struct {
 }
 
 type healthBook struct {
-	Mu          sync.Mutex                            `json:"-"`
-	Loaded      bool                                  `json:"-"`
-	QuotaLimits map[AccountQuotaKey]AccountQuotaLimit `json:"-"`
-	ManualQuota map[string]*manualQuotaRead           `json:"-"`
-	Recs        map[string]*LauncherHealth            `json:"-"` // by healthKey
-	rev         uint64                                // the latest LauncherHealth.rev given
-	Repairs     map[string]*machineRepair             `json:"-"` // by broken machine
-	online      map[string]bool                       // reachable at the last look
-	checking    map[string]bool                       // machines being checked now
-	wake        chan struct{}                         // new recovery deadlines to consider before the next round
+	Mu                sync.Mutex                                    `json:"-"`
+	Loaded            bool                                          `json:"-"`
+	QuotaLimits       map[AccountQuotaKey]AccountQuotaLimit         `json:"-"`
+	CapacityCooldowns map[capacityCooldownKey]modelCapacityCooldown `json:"-"`
+	ManualQuota       map[string]*manualQuotaRead                   `json:"-"`
+	Recs              map[string]*LauncherHealth                    `json:"-"` // by healthKey
+	rev               uint64                                        // the latest LauncherHealth.rev given
+	Repairs           map[string]*machineRepair                     `json:"-"` // by broken machine
+	online            map[string]bool                               // reachable at the last look
+	checking          map[string]bool                               // machines being checked now
+	wake              chan struct{}                                 // new recovery deadlines to consider before the next round
 	// The app's starts answered at once (launcher_health_starts.go): those seen starting, by machine and session, and
 	// the failed ones already counted, when (kept with the records: healthStore.Counted).
 	Starting  map[[2]string]startWatch  `json:"-"`
@@ -459,7 +461,13 @@ func (r LauncherHealth) withEndpoint(ep assistantwire.EndpointHealth, fallbackLa
 		r.CheckedAt = ep.CheckedAt
 	}
 	if r.State == HealthOK {
-		r.Fails, r.Repairs, r.BlockedReason = 0, 0, ""
+		r.Fails, r.Repairs = 0, 0
+	}
+	if r.State != HealthBlocked {
+		r.BlockedReason = ""
+	}
+	if r.Kind != ErrKindUsageLimit {
+		r.ResetsAt, r.LimitModels, r.LimitResets = nil, nil, nil
 	}
 	return r
 }
@@ -1413,6 +1421,25 @@ func ClassifyLauncherError(text string) string {
 	return ErrKindOther
 }
 
+// isTransientRateLimitError reports whether text describes a transient gateway
+// HTTP 429 or rate-limit burst rather than a subscription usage limit, hard
+// quota/billing exhaustion, auth failure, model route defect, or unreachable
+// endpoint. Single transient 429 bursts must not poison a healthy channel into
+// HealthFailing or launch a local repair loop.
+func isTransientRateLimitError(text string) bool {
+	if ClassifyLauncherError(text) != ErrKindOther {
+		return false
+	}
+	if !modelretry.RateLimited(text) || modelretry.Permanent(text) {
+		return false
+	}
+	low := strings.ToLower(text)
+	return !strings.Contains(low, "quota") &&
+		!strings.Contains(low, "credit") &&
+		!strings.Contains(low, "billing") &&
+		!strings.Contains(low, "budget")
+}
+
 var nativeNotLoggedInRe = lazyre.New(`(?i)not logged in|please run /login|missing bearer|401\s+unauthori[sz]ed|\bunauthori[sz]ed\b|unauthenticated|auth_required|authentication[ _-]?required|no oauth token|no \w+ auth token|requires \w+ auth|auth login|codex_not_logged_in|sign in|please log in|authentication_error|invalid (or missing )?(api[ _-]?key|x-api-key|token|bearer)|token (has )?expired`)
 
 // isNativeNotLoggedIn reports whether a failure on a native sign-in channel means missing local credentials rather
@@ -1465,6 +1492,9 @@ func (r LauncherHealth) RepairNow() bool {
 		return false
 	case ErrKindModelRoute, ErrKindAuth, ErrKindCLIOutdated:
 		return true
+	}
+	if r.Kind == ErrKindOther && isTransientRateLimitError(r.Error) {
+		return false
 	}
 	return r.Fails >= 2
 }
@@ -1541,7 +1571,7 @@ func (c *Component) LauncherHealthRoutes() {
 		cfg := c.HealthConfig(ctx)
 		cfg.Interval = 0 // everything is due
 		var out []LauncherHealth
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			if (machine != "" && d.ID != machine) || !d.Reachable {
 				continue
 			}
@@ -1566,7 +1596,7 @@ func (c *Component) LauncherHealthRoutes() {
 		cfg := c.HealthConfig(ctx)
 		cfg.Interval = 0 // everything is due
 		var out []LauncherHealth
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			if (machine != "" && d.ID != machine) || !d.Reachable {
 				continue
 			}

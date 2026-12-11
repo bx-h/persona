@@ -29,6 +29,7 @@ type Hub struct {
 	projectReview projectReviewRelay
 	passwordLogin passwordLoginState
 	browserLogin  browserLoginState
+	urlSign       urlSignState
 	// errs: the hub's own error reports on their way to the managers (error_reports.go).
 	errs hubErrors
 
@@ -56,14 +57,16 @@ type Hub struct {
 	cfg        *Config
 	readOnlyMu sync.RWMutex // leaf lock guarding runtime toggles of cfg.Security.AllowReadOnlySessions
 	version    string
-	build      update.Build    // channel, build number, where updates come from (docs/operations/hub-update.md)
-	upd        *updater        // updating itself to the publisher's release (selfupdate.go)
-	recovery   recoveryService // read-only whole-install Recovery inventory (recovery_routes.go)
+	build      update.Build     // channel, build number, where updates come from (docs/operations/hub-update.md)
+	upd        *updater         // updating itself to the publisher's release (selfupdate.go)
+	shareSite  sharingSiteState // the sharing site set in the app (sharing_site.go)
+	recovery   recoveryService  // read-only whole-install Recovery inventory (recovery_routes.go)
+	changelog  hubChangelog     // deployment history and derived highlights (changelog.go)
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
 	assistantProc assistantGate
-	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578 PR-3)
+	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578)
 	// deviceFinishes: device sessions that ended while a snapshot paused
 	// writes, written on resume (devicesessions.go).
 	deviceFinishesMu      sync.Mutex
@@ -392,6 +395,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}()
 	h.store = database
+	if err := h.validateDevicesOwner(ctx); err != nil {
+		return err
+	}
+	if err := h.validateFixedManager(ctx, "ui_placements_owner", h.cfg.UIPlacementsOwner); err != nil {
+		return err
+	}
 	h.startHelloWriters()
 	go func() {
 		select {
@@ -442,6 +451,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
 	h.loadMachineTrust(ctx) // before the manager connects them and the assistant asks (machine_trust.go)
+	h.loadSharingSite(ctx)  // in the manager's first hand-over (sharing_site.go)
 	h.startDevices(ctx)
 	go h.machineTrustLoop(ctx)
 	h.initMesh(ctx) // before the manager connects: a member leaves its computers to the center (mesh_group.go)

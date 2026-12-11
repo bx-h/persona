@@ -3,7 +3,7 @@ import { conversationDeletionScope, deletedConversationID, onConversationDeleted
 // Tasks dispatched from an assistant conversation (docs/assistant/unified-entry.md, iOS TasksStore / Shared/Tasks.swift): the plans,
 // each conversation's feed (what the hub inserted into it), where those go among the chat's lines, the day lines and
 // the quick results. A task is a todo whose `origin` is the conversation; its state is the todo's (lib/todos.ts).
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore, type ReactElement } from "react";
 import { api, enc } from "./api";
 import { formatDate, t } from "../i18n";
 import { parseAPIError } from "./api-errors";
@@ -19,10 +19,13 @@ import type { PlanTaskPrerequisite, Todo, TodoAsk } from "./todos";
 export type { PlanTaskPrerequisite };
 import { BUILTIN_MANAGER, conversationManager, defaultManager, itemHeaders, MANAGER_HEADER, managerHeaderFor, noteConversation, routedConversationManager, stampedHeaders } from "./manager-choice";
 import { currentRoster, initialRosterRead, managerOf } from "./managers";
-import { canonicalMcpToolName, stripToolResultTimestampHeaders, type ChatLine } from "./turns";
+import { readPersonaToolCall } from "./persona-tool-call";
+import { stripToolResultTimestampHeaders, type ChatLine } from "./turns";
 import { sameValue } from "./stable-lines";
 import type { Item } from "./types";
 import { upsertTaskCards, type TaskCardMetadata } from "./task-cards";
+import { newerTray } from "./conversation-tray";
+import type { ConversationTray } from "./conversation-tray-wire";
 import { timeNs } from "./times";
 import { MountReferences } from "./mount-references";
 
@@ -60,6 +63,15 @@ export interface PlanTask {
   workspace_resolved?: TaskWorkspaceResolved;
   launcher?: string;
   model?: string;
+  /** The hub's resolved launch, available before the Agent session appears. */
+  resolved?: {
+    agent?: string;
+    runtime?: string;
+    legacy_launcher?: string;
+    preset?: string;
+    requested_preset?: string;
+    preset_display_name?: string;
+  };
   /** An Agent preset (#2225): a tier of the model profile in use, resolved when the task starts. */
   tier?: string;
   permission?: string;
@@ -432,6 +444,8 @@ interface FeedState {
   beforeClearFeeds: Record<string, FeedItem[]>;
   plans: Record<string, TaskPlan>;
   taskCards: Record<string, TaskCardMetadata[]>;
+  /** Each conversation's tray as the manager sorted it (#25810): from its feed answer and each assistant_tray. */
+  trays: Record<string, ConversationTray>;
   /** Conversation → the task the next message goes to ("Tell "xx""). */
   routes: Record<string, string | { todoId: string; askedAt: string }>;
   busy: Record<string, boolean>;
@@ -439,7 +453,7 @@ interface FeedState {
   later: Record<string, boolean>;
 }
 
-let st: FeedState = { feeds: {}, beforeClearFeeds: {}, plans: {}, taskCards: {}, routes: {}, busy: {}, later: {} };
+let st: FeedState = { feeds: {}, beforeClearFeeds: {}, plans: {}, taskCards: {}, trays: {}, routes: {}, busy: {}, later: {} };
 export interface FeedTail {
   manager: string;
   watermark: string;
@@ -696,6 +710,8 @@ export interface FeedPage {
   plans?: Record<string, TaskPlan>;
   pending_plan_ids?: string[];
   task_cards?: TaskCardMetadata[] | null;
+  /** The conversation's tray (#25810); absent from a hub or manager without it. */
+  tray?: ConversationTray | null;
   views?: Record<string, AssistantView>;
   view_actions?: Record<string, ViewAction>;
   view_blocks?: string[];
@@ -830,6 +846,13 @@ function applyFeedPage(conversation: string, res: FeedPage, readingAt: number, o
     set({ taskCards: { ...st.taskCards, [conversation]: upsertTaskCards(cards, res.task_cards) } });
   }
   if (res.views || res.view_actions || res.view_blocks) applySnapshot(conversation, res);
+  if (res.tray && !beforeClear && !history) keepTray(conversation, res.tray);
+}
+
+/** Keeps a conversation's tray unless the one kept is newer. */
+function keepTray(conversation: string, tray: ConversationTray) {
+  if (deletedConversationID(conversation) || !newerTray(st.trays[conversation], tray)) return;
+  set({ trays: { ...st.trays, [conversation]: tray } });
 }
 
 async function readFeedTail(conversation: string, manager: string, tailSize: number): Promise<boolean> {
@@ -927,6 +950,9 @@ export async function loadToday(conversation: string) {
   }
 }
 
+onHubEvent("assistant_tray", (m) => {
+  if (typeof m.conversation === "string" && m.tray && typeof m.tray === "object") keepTray(m.conversation, m.tray as ConversationTray);
+});
 onHubEvent("assistant_feed", (m) => {
   const it = m.item as FeedItem | undefined;
   if (it) {
@@ -1104,7 +1130,8 @@ export type DisplayLine =
   | { kind: "chat"; id: string; line: ChatLine }
   | { kind: "feed"; id: string; item: FeedItem }
   | { kind: "quick"; id: string; result: QuickResult }
-  | { kind: "day"; id: string; date: Date };
+  | { kind: "day"; id: string; date: Date }
+  | { kind: "auto_section"; id: string; divider: ReactElement };
 
 /** When the user sent the line's message (feed items go before the first message sent after them). */
 function inputTime(line: ChatLine): number | undefined {
@@ -1132,9 +1159,10 @@ function lineTime(l: DisplayLine): number | undefined {
 
 /** A reminder or an event the assistant added on the phone, from its tool call. */
 export function quickResult(use: Item, result?: Item): QuickResult | undefined {
-  const short = (canonicalMcpToolName(use.tool_name) ?? "").split("__").at(-1);
+  if (!result || result.is_error || !result.text) return undefined;
+  const short = readPersonaToolCall(use).name?.split("__").at(-1);
   const kind = short === "phone_reminders_create" ? "reminder" : short === "phone_calendar_create_event" ? "event" : undefined;
-  if (!kind || !result || result.is_error || !result.text) return undefined;
+  if (!kind) return undefined;
   try {
     const o = JSON.parse(stripToolResultTimestampHeaders(result.text)) as Record<string, unknown>;
     if (typeof o.id !== "string" || !o.id) return undefined;
@@ -1231,9 +1259,9 @@ export function isToday(iso: string, now = new Date()): boolean {
 }
 
 onConversationDeleted((_mid, sid) => {
-  const feeds = { ...st.feeds }, taskCards = { ...st.taskCards }, routes = { ...st.routes };
+  const feeds = { ...st.feeds }, taskCards = { ...st.taskCards }, routes = { ...st.routes }, trays = { ...st.trays };
   const beforeClearFeeds = { ...st.beforeClearFeeds };
-  delete feeds[sid]; delete taskCards[sid]; delete routes[sid];
+  delete feeds[sid]; delete taskCards[sid]; delete routes[sid]; delete trays[sid];
   delete beforeClearFeeds[sid]; clearFloors.delete(sid);
   feedReads.delete(sid);
   again.delete(sid); todayAsked.delete(sid);
@@ -1243,5 +1271,5 @@ onConversationDeleted((_mid, sid) => {
     if (plan.conversation === sid) { planRevisions.delete(id); return false; }
     return true;
   }));
-  set({ feeds, beforeClearFeeds, taskCards, routes, plans });
+  set({ feeds, beforeClearFeeds, taskCards, trays, routes, plans });
 });

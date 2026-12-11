@@ -30,8 +30,9 @@ const (
 	orchestrationModelLed   = settings.OrchestrationModelLed
 	orchestrationAutonomous = settings.OrchestrationAutonomous
 
-	supervisorBacklogLimit     = 5
-	scheduledWorkQueueMaxRunes = 1400 // 800 for the queue lines, 600 for the launcher-group usage lines
+	supervisorBacklogLimit = 5
+	// 800 for the queue lines, ~600 for the launcher-group usage lines, ~50 for the merged-PR line, and ~950 for the patrol lines.
+	scheduledWorkQueueMaxRunes = 2450
 
 	backlogHintTaskCooldown = 15 * time.Minute
 	backlogHintDirCooldown  = 2 * time.Minute
@@ -110,24 +111,14 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string)
 	canon := s.canonical(machine)
 	cc := autonomy.NewCallerContext(policy, canon, session).WithWebBundleReview(extwire.IsWebBundleReviewSession(session))
 	_, guest, guestErr := s.guestOf(ctx, canon, session)
-	if guestErr != nil {
-		cc = cc.WithTrustVerificationError(true)
-	}
 	isGuest := guest || s.isRoom(session)
-	if !isGuest {
-		if sess, ok := s.nodeSession(canon, session); ok {
-			if sess.Origin == OriginMeeting || (sess.Cwd != "" && (sessionauth.IsMeetingRoomCwd(sess.Cwd) || sessionauth.IsGuestCwd(sess.Cwd, "", ""))) {
-				isGuest = true
-			}
-		}
+	if sess, ok := s.nodeSession(canon, session); !isGuest && ok {
+		isGuest = sess.Origin == OriginMeeting || (sess.Cwd != "" && (sessionauth.IsMeetingRoomCwd(sess.Cwd) || sessionauth.IsGuestCwd(sess.Cwd, "", "")))
 	}
 	_, waking := s.activeExternalWatchWake(canon, session, time.Now())
 	_, meetingRefused := s.meetingRefuses(ctx, canon, session, settings.ToolName, true)
 	meetingRunning, meetingErr := s.meetingTurnRunning(ctx, canon, session)
 	inboxAgent, inboxErr := s.inboxHasAgentSession(ctx, session)
-	if meetingErr != nil || inboxErr != nil {
-		cc = cc.WithTrustVerificationError(true)
-	}
 	extOrigin := meetingRefused || isOutwardReader(ctx) || s.outwardReader(ctx, canon, session) ||
 		s.isInboxModelCall(ctx, canon, session, "") || s.isInboxAgent(session) || inboxAgent ||
 		s.isInboxOrigin(ctx, canon, session, true) || s.isAsideModelCall(ctx, canon, session, "") ||
@@ -137,20 +128,40 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string)
 	isMain := eff.Main != "" && eff.Main == session && s.sameMachine(canon, eff.mainRouteMachine())
 	isLeader := s.isLeader(ctx, session) && s.validateSupervisorLead(ctx, session) == nil
 	if isLeader {
-		if leadMachine := s.directionMachine(ctx, eff, session); leadMachine != "" && !s.sameMachine(canon, leadMachine) {
-			isLeader = false
-		}
+		lead := s.directionMachine(ctx, eff, session)
+		isLeader = lead == "" || s.sameMachine(canon, lead)
 	}
 	isBg := s.isBackgroundCallerOn(ctx, canon, session)
-	supervised := false
+	supervised, sched, owner, trustErr, originErr := false, false, false, false, false
 	if !isMain && !isLeader && !isBg {
-		var trustErr bool
-		supervised, trustErr = s.trustedSupervisedTaskChain(ctx, eff, canon, session)
-		if trustErr {
-			cc = cc.WithTrustVerificationError(true)
+		if supervised, trustErr = s.trustedSupervisedTaskChain(ctx, eff, canon, session); !supervised && !trustErr {
+			owner, sched, originErr = s.autonomyOriginRole(ctx, canon, session)
 		}
 	}
-	return autonomy.EvaluateCaller(cc.WithGuest(isGuest).WithExternalWatchWake(waking).WithExternalOrigin(extOrigin).WithExternalDataTurn(extDataTurn).WithRoles(isMain, isLeader, isBg, supervised))
+	cc = cc.WithTrustVerificationError(guestErr != nil || meetingErr != nil || inboxErr != nil || trustErr || originErr)
+	return autonomy.EvaluateCaller(cc.WithGuest(isGuest).WithExternalWatchWake(waking).WithExternalOrigin(extOrigin).WithExternalDataTurn(extDataTurn).WithRoles(isMain, isLeader, isBg, supervised).WithTrustedSchedule(sched).WithOwnerConversation(owner))
+}
+
+// autonomyOriginRole: session on machine is, as the origin book noted at its start (never a backfill's guess, no
+// extension's token), an ordinary conversation the owner opened (owner) or the own run conversation of a saved owner
+// schedule task (sched), outside any privacy-space boundary; failed when the book or the schedule cannot be read.
+func (s *Service) autonomyOriginRole(ctx context.Context, machine, session string) (owner, sched, failed bool) {
+	b := &s.origins
+	b.mu.Lock()
+	loaded, o := s.originsLocked(ctx), convOrigin{}
+	if p := b.m[session]; loaded && p != nil {
+		o = *p
+	}
+	b.mu.Unlock()
+	if !loaded || o.By != originByStart || o.Ext != "" || (o.MachineID != "" && !s.sameMachine(machine, o.MachineID)) ||
+		(o.Origin != OriginUser && o.Origin != OriginTask) || s.sessionSpacePolicyBlocked(ctx, machine, session) {
+		return false, false, !loaded
+	}
+	if o.Origin == OriginUser {
+		return true, false, false
+	}
+	sched, err := s.schedule().OwnerRunConversation(ctx, o.Ref, session, func(m string) bool { return m == "" || s.sameMachine(machine, m) })
+	return false, sched && err == nil, err != nil
 }
 
 func (s *Service) isTrustedSupervisorID(ctx context.Context, eff Settings, sid string) bool {
@@ -204,7 +215,7 @@ func (s *Service) isPrivacySpaceOutbound(ctx context.Context, ix proto.Interacti
 
 func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, bool, error) {
 	caller := s.autonomousCaller(ctx, ix.MachineID, ix.SessionID)
-	gate := autonomy.EvaluatePreparedCard(caller, ix, s.isPrivacySpaceOutbound(ctx, ix), func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r })
+	gate := autonomy.EvaluatePreparedCard(caller, ix, func() bool { return s.isPrivacySpaceOutbound(ctx, ix) }, func(cmd string) string { r, _ := classifyParkWatchCommand(cmd); return r })
 	if !gate.Allowed() {
 		return approvalops.Outcome{}, false, nil
 	}
@@ -213,11 +224,11 @@ func (s *Service) tryAutonomousPreparedCard(ctx context.Context, ix proto.Intera
 }
 
 func (s *Service) tryAutonomousHubCard(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool) {
-	return autonomy.ExecuteHubCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), s.isPrivacySpaceOutbound(ctx, ix))
+	return autonomy.ExecuteHubCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), func() bool { return s.isPrivacySpaceOutbound(ctx, ix) })
 }
 
 func (s *Service) tryAutonomousAgentCard(ctx context.Context, ix proto.Interaction, confirmsOutbound bool) (proto.Resolution, bool) {
-	return autonomy.ExecuteAgentCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), confirmsOutbound || s.isPrivacySpaceOutbound(ctx, ix))
+	return autonomy.ExecuteAgentCard(ctx, s.autonomyEngine(), s.store(), s.autonomousCaller(ctx, ix.MachineID, ix.SessionID), ix, ownerAuthLinkQuestion(ix), func() bool { return confirmsOutbound || s.isPrivacySpaceOutbound(ctx, ix) })
 }
 
 func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session, name string, args json.RawMessage) (*autonomyPlanAudit, bool) {
@@ -225,12 +236,12 @@ func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session,
 		return nil, false
 	}
 	caller := s.autonomousCaller(ctx, machine, session)
-	privacyBlocked := s.selfPolicy(ctx, session).ConfirmOutbound || s.sessionSpacePolicyBlocked(ctx, machine, session)
-	gate := autonomy.EvaluatePhoneWrite(caller, name, args, privacyBlocked)
-	if !gate.Allowed() {
-		return nil, false
+	if gate := autonomy.EvaluatePhoneWrite(caller, name, args, func() bool {
+		return s.selfPolicy(ctx, session).ConfirmOutbound || s.sessionSpacePolicyBlocked(ctx, machine, session)
+	}); gate.Allowed() {
+		return &autonomyPlanAudit{caller: caller, gate: gate}, true
 	}
-	return &autonomyPlanAudit{caller: caller, gate: gate}, true
+	return nil, false
 }
 
 func (s *Service) recordAutonomousPhoneWrite(ctx context.Context, audit *autonomyPlanAudit, name string, isErr bool) {
@@ -263,13 +274,6 @@ func (s *Service) noteAutonomySendTurn(machine, session, text string, viaMarked 
 
 func (s *Service) clearAutonomyExternalTurn(machine, session string) {
 	s.autonomyEngine().ClearExternalDataTurn(s.canonical(machine), session)
-}
-
-func sanitizeSupervisorApprovalReason(reason string) string {
-	if strings.EqualFold(strings.TrimSpace(reason), autonomy.AutonomousReason) {
-		return "supervisor: " + strings.TrimSpace(reason)
-	}
-	return reason
 }
 
 type autonomyPlanAudit struct {
@@ -454,11 +458,8 @@ func effectiveMaxReworkRounds(n int) int {
 	return min(n, maxTotalReworkRounds)
 }
 
-func maxReworkRoundsOf(v Settings) int {
-	if v.MaxReworkRounds == nil {
-		return maxReworkRounds
-	}
-	return effectiveMaxReworkRounds(*v.MaxReworkRounds)
+func maxReworkRoundsOf(v Settings) int { // the saved value, else the tier's default (autonomy.ReworkRounds)
+	return effectiveMaxReworkRounds(autonomy.ReworkRounds(v.OrchestrationPolicy, v.MaxReworkRounds))
 }
 
 func (s *Service) maxReworkRounds(ctx context.Context) int { return maxReworkRoundsOf(s.settings(ctx)) }
@@ -475,6 +476,7 @@ func (s *Service) setMaxReworkRounds(ctx context.Context, raw json.RawMessage) (
 	if s.store() == nil {
 		return nil, errors.New("no database on this manager")
 	}
+	savedMsg := fmt.Sprintf("%s is %d (hard safety cap %d) for subsequent task reviews", maxReworkRoundsKey, next, maxTotalReworkRounds)
 	return &ownChange{
 		cardText: func(l i18n.Lang) string {
 			return i18n.T(l, "assistant-settings_tool.change_max_rework_rounds", i18n.Args{"before": before, "after": next, "max": maxTotalReworkRounds})
@@ -484,12 +486,24 @@ func (s *Service) setMaxReworkRounds(ctx context.Context, raw json.RawMessage) (
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return fmt.Sprintf("%s is %d (hard safety cap %d) for subsequent task reviews", maxReworkRoundsKey, next, maxTotalReworkRounds), nil
+			return savedMsg, nil
 		},
+		reversible: s.settingsReversible(ctx, before, next, func(v Settings) any { return v.MaxReworkRounds },
+			func(v *Settings) error { v.MaxReworkRounds = &next; return nil }, savedMsg, nil),
 	}, nil
 }
 
-func todoPriorityRank(priority string) int { return autonomy.TodoPriorityRank(priority) }
+func prioritizeOwnerRequestsOf(v Settings) bool {
+	return v.PrioritizeOwnerRequests != nil && *v.PrioritizeOwnerRequests
+}
+
+func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string) bool {
+	if machine == "" || session == "" || ctx.Value(asideCallerKey{}) != nil || isOutwardReader(ctx) ||
+		s.handedOver(session) || s.autopullReplenishTurnActive(machine, session) {
+		return false
+	}
+	return s.schedule().VerifiedOwnerTurn(ctx, machine, session)
+}
 
 func (s *Service) backlogHintTime() time.Time {
 	if s.backlogHintNow != nil {
@@ -505,10 +519,6 @@ func (s *Service) clearBacklogHintForTask(self, todoID string) {
 	s.backlogHints.mu.Lock()
 	delete(s.backlogHints.byTask, self+"|"+todoID)
 	s.backlogHints.mu.Unlock()
-}
-
-func pruneBacklogHintMap(m map[string]backlogHintStamp, incomingKey string, now time.Time, cooldown time.Duration) {
-	autonomy.PruneTimestampMap(m, backlogHintMaxEntries, incomingKey, now, cooldown, func(v backlogHintStamp) time.Time { return v.at })
 }
 
 func (s *Service) allowWaitBacklogHint(self, todoID, verdict, digest string, active int) bool {
@@ -528,8 +538,9 @@ func (s *Service) allowWaitBacklogHint(self, todoID, verdict, digest string, act
 	if s.backlogHints.byDir == nil {
 		s.backlogHints.byDir = map[string]backlogHintStamp{}
 	}
-	pruneBacklogHintMap(s.backlogHints.byTask, taskKey, now, backlogHintTaskCooldown)
-	pruneBacklogHintMap(s.backlogHints.byDir, self, now, backlogHintDirCooldown)
+	stampAt := func(v backlogHintStamp) time.Time { return v.at }
+	autonomy.PruneTimestampMap(s.backlogHints.byTask, backlogHintMaxEntries, taskKey, now, backlogHintTaskCooldown, stampAt)
+	autonomy.PruneTimestampMap(s.backlogHints.byDir, backlogHintMaxEntries, self, now, backlogHintDirCooldown, stampAt)
 	stamp := backlogHintStamp{verdict: verdict, digest: digest, active: active, at: now}
 	s.backlogHints.byTask[taskKey], s.backlogHints.byDir[self] = stamp, stamp
 	return true
@@ -573,26 +584,21 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 	if len(ready) == 0 {
 		return nil, 0, 0
 	}
+	boostOn := prioritizeOwnerRequestsOf(s.settings(ctx))
 	slices.SortFunc(ready, func(a, b Todo) int {
-		return cmp.Or(todoPriorityRank(a.Priority)-todoPriorityRank(b.Priority), a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.ID, b.ID))
+		return autonomy.CompareBacklogPriority(boostOn, a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, a.CreatedAt, a.ID,
+			b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, b.CreatedAt, b.ID)
 	})
 	return ready, s.directionInFlight(ctx, self), s.directionCap(ctx, self, taskProject, s.admissionSettings(ctx))
 }
 
-func backlogItemsOf(ready []Todo) []autonomy.BacklogItem {
+func backlogItemsOf(ready []Todo, boostOn bool) []autonomy.BacklogItem {
 	items := make([]autonomy.BacklogItem, len(ready))
 	for i, todo := range ready {
-		items[i] = autonomy.NewBacklogItem(todo.ID, todo.Title, todo.Priority)
+		items[i] = autonomy.NewBacklogItem(todo.ID, todo.Title, todo.Priority).
+			WithOwnerRequested(autonomy.OwnerRequestBoosted(boostOn, todo.OwnerRequested, todo.OwnerPriorityOverride))
 	}
 	return items
-}
-
-func formatSupervisorBacklogHint(ready []Todo, active, capLimit int, waitVerdict string) string {
-	return autonomy.FormatSupervisorBacklogHint(backlogItemsOf(ready), supervisorBacklogLimit, active, capLimit, waitVerdict)
-}
-
-func backlogHintDigest(ready []Todo) string {
-	return autonomy.BacklogHintDigest(backlogItemsOf(ready), supervisorBacklogLimit)
 }
 
 func (s *Service) supervisorBacklogHint(ctx context.Context, self, closedTodoID string) string {
@@ -604,7 +610,7 @@ func (s *Service) supervisorBacklogHint(ctx context.Context, self, closedTodoID 
 	if len(ready) == 0 {
 		return ""
 	}
-	return formatSupervisorBacklogHint(ready, active, capLimit, "")
+	return autonomy.FormatSupervisorBacklogHint(backlogItemsOf(ready, prioritizeOwnerRequestsOf(s.settings(ctx))), supervisorBacklogLimit, active, capLimit, "")
 }
 
 func (s *Service) supervisorBacklogHintOnWait(ctx context.Context, self, todoID, verdict string) string {
@@ -612,10 +618,11 @@ func (s *Service) supervisorBacklogHintOnWait(ctx context.Context, self, todoID,
 		return ""
 	}
 	ready, active, capLimit := s.collectSupervisorBacklog(ctx, self, todoID)
-	if len(ready) == 0 || capLimit > 0 && active >= capLimit || !s.allowWaitBacklogHint(self, todoID, verdict, backlogHintDigest(ready), active) {
+	items := backlogItemsOf(ready, prioritizeOwnerRequestsOf(s.settings(ctx)))
+	if len(ready) == 0 || capLimit > 0 && active >= capLimit || !s.allowWaitBacklogHint(self, todoID, verdict, autonomy.BacklogHintDigest(items, supervisorBacklogLimit), active) {
 		return ""
 	}
-	return formatSupervisorBacklogHint(ready, active, capLimit, verdict)
+	return autonomy.FormatSupervisorBacklogHint(items, supervisorBacklogLimit, active, capLimit, verdict)
 }
 
 func todoMatchesSupervisorDirection(t Todo, self, closedDir string, leaders []string) bool {
@@ -664,7 +671,11 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 			resLines = append(resLines, autonomy.FormatResourceLine(d.ID, d.Capacity, running, slots, waiting, snap.Queue != nil, snap.Unknown))
 		}
 	}
-	return autonomy.FormatScheduledWorkQueueWithPrefix(s.launcherGroupUsageLines(ctx, time.Now()), active, queued, resLines, scheduledWorkQueueMaxRunes)
+	now := time.Now()
+	prefix := []string{fmt.Sprintf("PRs merged in the past hour: %d", s.mergedPRsSince(now.Add(-time.Hour), now))}
+	prefix = append(prefix, s.launcherGroupUsageLines(ctx, now)...)
+	prefix = append(prefix, s.patrolWorkQueueLines(ctx, now)...)
+	return autonomy.FormatScheduledWorkQueueWithPrefix(prefix, active, queued, resLines, scheduledWorkQueueMaxRunes)
 }
 
 func (s *Service) launcherGroupUsageLines(ctx context.Context, now time.Time) []string {
@@ -690,4 +701,42 @@ func (s *Service) launcherGroupUsageLines(ctx context.Context, now time.Time) []
 		}
 		return out, nil
 	})
+}
+
+func (s *Service) patrolWorkQueueLines(ctx context.Context, now time.Time) []string {
+	cfg := s.settings(ctx)
+	_, names := s.currentLeaders(ctx, cfg)
+	type target struct {
+		ok   bool
+		name string
+	}
+	targets := map[string]target{}
+	var todos []Todo
+	s.todos.mu.RLock()
+	for _, todo := range s.todos.todos {
+		if todo != nil && todo.DoneAt == nil && !todo.Cancelled() && !todo.isConcern() && !isAskTodo(todo.ID) &&
+			strings.TrimSpace(todo.MergedInto) == "" && effectiveTodoItemType(*todo, false) != db.ItemTypePersonal {
+			todos = append(todos, *todo)
+		}
+	}
+	s.todos.mu.RUnlock()
+	candidates := make([]autonomy.PatrolCandidate, 0, len(todos))
+	for _, t := range todos {
+		ownerless := t.StartError == "" && (t.SomedayUntil == nil || !t.SomedayUntil.After(now)) && !todoHeld(t, cfg)
+		halfMoved, dirName := false, ""
+		if dir, sup := t.DirectionID, supervisorOf(t); dir != "" && dir != cfg.Main && slices.Contains(cfg.Leaders, dir) && sup != "" && sup != dir && !todoHasActiveAgent(t) {
+			to, seen := targets[dir]
+			if !seen {
+				d, known, loaded := s.directionSnapshot(ctx, dir)
+				to = target{ok: loaded && !(known && (d.Outside != nil || d.EndedAt != nil)), name: cmp.Or(strings.TrimSpace(names[dir]), strings.TrimSpace(d.Name), short(dir))}
+				targets[dir] = to
+			}
+			halfMoved, dirName = to.ok, to.name
+		}
+		waiting := strings.TrimSpace(t.WaitingKind) != "" || strings.TrimSpace(t.WaitingOn) != ""
+		candidates = append(candidates, autonomy.NewPatrolCandidate(t.ID, t.Title, dirName, ownerless, halfMoved, waiting, t.CreatedAt, cmp.Or(t.UpdatedAt, t.CreatedAt)))
+	}
+	oldest := map[string]time.Time{}
+	status := s.autopullStatusWithOldestReady(ctx, now, oldest)
+	return autonomy.BuildPatrolLines(candidates, status, oldest, s.autopull.StatusSnapshot().FirstSweepAt(), now)
 }

@@ -1,7 +1,6 @@
 package ai
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -48,8 +47,11 @@ func (c *Client) chatCompletionsWithBreakdown(ctx context.Context, hc *http.Clie
 	if droppedEffort {
 		delete(body, "reasoning_effort")
 	}
+	if r.Schema.set() {
+		body["response_format"] = r.Schema.chatFormat()
+	}
 	// Each rejected field is changed at most once, so independent compatibility retries stay bounded.
-	renamedTokens, droppedStreamOptions := false, false
+	renamedTokens, droppedStreamOptions, unstructured := false, false, false
 	for {
 		encoded, _ := json.Marshal(body)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiEndpoint(c.cfg.BaseURL, "chat/completions"), bytes.NewReader(encoded))
@@ -97,9 +99,17 @@ func (c *Client) chatCompletionsWithBreakdown(ctx context.Context, hc *http.Clie
 				delete(body, "stream_options")
 				continue
 			}
+			if !unstructured && body["response_format"] != nil &&
+				(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && rejectsSchema(raw) {
+				unstructured = true
+				delete(body, "response_format")
+				logf("ai: chat/completions: the upstream refused response_format (structured output); asking once more without it")
+				continue
+			}
 			return Reply{}, outputBreakdown{}, false, c.newHTTPError(resp, raw, key)
 		}
 		reply, bd, err := readCompletionsWithBreakdown(resp.Body, r.OnText)
+		reply.Unstructured = unstructured
 		resp.Body.Close()
 		var limit *streamLimit
 		return reply, bd, !errors.As(err, &limit), err
@@ -408,16 +418,10 @@ func readCompletionsWithBreakdown(body io.Reader, onText func(string)) (Reply, o
 	var reply Reply
 	var bd outputBreakdown
 	var text strings.Builder
-	var data []string
 	finished, done := false, false
 	refusal := "" // the RefusalError reason once the model declines: refusal, or content_filter
-	consume := func() error {
-		if len(data) == 0 {
-			return nil
-		}
-		payload := strings.Join(data, "\n")
-		data = data[:0]
-		if payload == "[DONE]" {
+	consume := func(payload string) error {
+		if strings.TrimSpace(payload) == "[DONE]" {
 			done = true
 			return nil
 		}
@@ -490,28 +494,20 @@ func readCompletionsWithBreakdown(body io.Reader, onText func(string)) (Reply, o
 		}
 		return nil
 	}
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 64<<10), 4<<20)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			if err := consume(); err != nil {
-				return Reply{}, bd, err
-			}
-			if done {
-				break
-			}
-		} else if value, ok := strings.CutPrefix(line, "data:"); ok {
-			data = append(data, strings.TrimPrefix(value, " "))
+	var eventErr error
+	if err := SSEEvents(body, func(payload string) bool {
+		if err := consume(payload); err != nil {
+			eventErr = err
+			return true
 		}
-	}
-	if err := scanner.Err(); err != nil {
+		return done
+	}); err != nil {
 		// reply already carries any usage/model chunks read before the cut: keep them for the usage hook rather than
 		// reporting the failed call as zero tokens. Its Text is still empty (assembled only after the scan).
 		return reply, bd, fmt.Errorf("ai: read stream: %w", err)
 	}
-	if err := consume(); err != nil {
-		return Reply{}, bd, err
+	if eventErr != nil {
+		return Reply{}, bd, eventErr
 	}
 	if !done && !finished {
 		return Reply{}, bd, fmt.Errorf("ai: stream ended without a completed reply: %w", io.ErrUnexpectedEOF)

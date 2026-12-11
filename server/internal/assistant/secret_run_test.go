@@ -24,7 +24,7 @@ import (
 
 const testPassword = "hunter2-SECRET-xyz"
 
-// secretRig is a manager with the fleet on, the assistant's computer "server" and the target "mac" (named "Mac mini"), a node there that answers secret.run, and everything the manager writes, logs or tells kept for a look.
+// secretRig is a manager with the fleet on, the assistant's computer "server" and the target "mac" (a desktop machine), a node there that answers secret.run, and everything the manager writes, logs or tells kept for a look.
 type secretRig struct {
 	t   *testing.T
 	s   *Service
@@ -362,9 +362,7 @@ func TestSecretRunKeepsNoPasswordInPostgres(t *testing.T) {
 
 // Not filled in in time after being viewed: expired, and the node never runs anything.
 func TestSecretRunExpiresWithoutRunning(t *testing.T) {
-	old := secretRunCardWait
-	secretRunCardWait = 250 * time.Millisecond
-	t.Cleanup(func() { secretRunCardWait = old })
+	shorten(t, &secretRunCardWait, 25*time.Millisecond)
 	r := newSecretRig(t, nil)
 	done := r.call(secretArgs)
 	ix := r.card()

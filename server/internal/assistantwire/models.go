@@ -238,10 +238,15 @@ var modelRoutes = []string{
 	"POST /api/v1/launchers/{name}/restore",
 	"GET /api/v1/launchers/{name}/uses", // what still names it, for the hide confirmation (#4661)
 	"GET /api/v1/launchers/{name}/quota",
+	"GET /api/v1/launchers/quotas", // every gateway's quota at once, merged by gateway and key (#29464)
 	"GET /api/v1/machines/{mid}/launchers",
 	"GET /api/v1/machines/{mid}/launchers/{name}/models",
 	"GET /api/v1/machines/{mid}/launchers/{name}/start-options",
 	"DELETE /api/v1/machines/{mid}/launchers/{name}/models/custom", // ?model=: forget a typed id (#1644)
+	"GET /api/v1/model-roles",
+	"PUT /api/v1/model-roles/{id}",
+	"DELETE /api/v1/model-roles/{id}",
+
 	// Model profiles (model_profiles.go there, docs/assistant/model-profiles.md).
 	"GET /api/v1/model-profiles",
 	"GET /api/v1/model-profiles/{id}/candidates",

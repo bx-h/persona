@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extmgr/mailport"
@@ -36,6 +37,21 @@ import (
 // How the manager runs this code: Run starts what the hub used to start (hub.go's start, in the same order), the
 // routes are served over the hub's relay (Accept), the hub's calls and events come in through Request and Event, and
 // the assistant's app.calls that are this code's through AppCall.
+
+// AnswerLocalAssistant answers an in-process extension call using the assistant's common handler.
+func AnswerLocalAssistant(ctx context.Context, answer rpc.Handler, method string, params json.RawMessage) (json.RawMessage, error) {
+	if method == devicewire.MethodTerminalOutput {
+		return nil, &rpc.Error{Code: "forbidden", Message: "terminal output admission requires the hub connection"}
+	}
+	out, err := answer(ctx, method, params)
+	if err != nil {
+		return nil, err
+	}
+	if raw, ok := out.(json.RawMessage); ok {
+		return raw, nil
+	}
+	return json.Marshal(out)
+}
 
 // Run starts the extensions, connectors and bots and runs their loops until ctx ends; then it stops the programs.
 func (h *Manager) Run(ctx context.Context) error {
@@ -58,7 +74,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	go h.inboxLoop(ctx)
 	go h.noLockLoop(ctx)
 	go h.extensionLeaseLoop(ctx)
-	h.extensions = newExtensionsWith(h.cfg.dir, h.cfg.extensionConfigs(h.logf), h.logf, h.modules())
+	h.extensions = newExtensionsWith(h.cfg.dir, h.cfg.extensionConfigs(h.logf), h.logf, h)
 	h.extensions.stats.redact = h.redactOwnSecrets
 	h.startTokenRecord(ctx) // before any extension starts with a token (extension_scopes.go)
 	h.startConnectors(ctx)  // the extensions' connectors join here (attachExtensions)
@@ -85,7 +101,12 @@ func (h *Manager) Run(ctx context.Context) error {
 	go h.larkMeetingStart(ctx) // the Lark meeting service (larkmeeting_host.go)
 	h.apiMux = http.NewServeMux()
 	h.registerRoutes(h.apiMux)
+	h.moduleUpdates.Lock()
+	// Reconcile choices published while the extension host was starting.
+	h.syncCacheMonitor()
+	h.syncGitHubConnector()
 	close(h.started)
+	h.moduleUpdates.Unlock()
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
@@ -150,6 +171,7 @@ func (h *Manager) ready(ctx context.Context) bool {
 // routes are the routes the hub relays here (extwire.Routes), as the hub had them.
 func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.botRoutes(api)
+	h.todoConfirmationRoutes(api)
 	h.agentRoutes(api)
 	h.connectorRoutes(api)
 	h.extensionRoutes(api)

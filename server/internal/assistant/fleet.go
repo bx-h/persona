@@ -15,8 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -32,7 +34,7 @@ import (
 //   - each Agent's state as the apps get it — the unified state, "Needs you", "Unread" / "Seen", the work and todos it shows —
 //     and the session lists (this file, fleet_sessions.go, fleet_seen.go);
 //   - the pushes and the Live Activity's content: when a finished turn is worth a push, a card's push, what the
-//     activity shows (fleet_push.go, fleet_live.go);
+//     activity shows (fleet_push.go, internal/assistant/fleetlive);
 //   - the nodes' MCP tools and assistant.lark (fleet_tools.go).
 //
 // The hub is told what the apps need (assistantwire fleet.*: the lists, the pending interactions, the fleet, the
@@ -86,10 +88,10 @@ type fleetBook struct {
 	// handoffPush: hand-off card id -> where the hub said its push went (secret_handoff.go), so an expired hand-off
 	// can say whether the user's devices could have been alerted.
 	handoffPush map[string]handoffPushOutcome
-	// upgradeEvery / upgradeFor override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard). Tests
-	// shorten them on their own Service before any session list comes, so an upgrade loop another test left running
-	// never reads what this one writes (#4554).
-	upgradeEvery, upgradeFor time.Duration
+	// Tests shorten these overrides on their own Service before any session list or card comes, so an upgrade loop or a
+	// card's route another test left running never reads what this one writes (#4554).
+	upgradeEvery, upgradeFor time.Duration  // override screenUpgradeEvery / screenUpgradeFor (0: those; upgradeScreenCard)
+	proposalRetry, judgeWait time.Duration  // override reconcileOwnerProposalClaim's 200 ms between tries and approveStandingInteraction's 5 s (0: those)
 	upgrades                 sync.WaitGroup // active screen-upgrade loops; database-backed fixtures wait during teardown
 	completionRuns           sync.WaitGroup // delayed turn completions already running when a fixture tears down
 	resolvedRuns             sync.WaitGroup // answered cards' hooks still running (interactionResolvedSoon)
@@ -113,8 +115,9 @@ type fleetBook struct {
 	// sent: what is kept of each machine's last session list told the hub (fleet.sessions or fleet.sessions_patch):
 	// digests and, for patches, its session ids in order. sentMu covers decoration through delivery (publishList), so
 	// the lists reach the hub in order.
-	sentMu sync.Mutex
-	sent   sessionspatch.History
+	sentMu  sync.Mutex
+	sent    sessionspatch.History
+	sidebar sidebar.Publisher
 	// archived is what was told of each machine's archived rows (fleet.archived, tellArchived), under sentMu.
 	archived map[string]archivedSent
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -178,18 +181,18 @@ type fleetBook struct {
 
 	undelivered heldActs // answers the manager's own Action did not take yet
 
-	live liveState // the Live Activity's content as last told (fleet_live.go)
+	live liveState // the Live Activity's content as last told, the counts view's and the trays' (fleetlive_wire.go)
 
-	started sync.Once
-	// The first reconnect and the first arriving card both wait for prior-process cleanup.
-	restored sync.Once
+	started  sync.Once
+	loops    sync.WaitGroup // expireLoop and the live loop (fleetStart)
+	restored sync.Once      // the first reconnect and the first arriving card both wait for prior-process cleanup
 
-	q        fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
-	followMu sync.Mutex
-	follows  map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
-	// unsettled: follows the devices did not take (fleet_follow.go): the next follow asks them again
-	unsettled map[[2]string]bool
+	q         fleetQueue // what the nodes' events start for the assistant, in order (fleet_follow.go)
+	followMu  sync.Mutex
+	follows   map[[2]string]bool // the conversations the channels follow (fleet_follow.go)
+	unsettled map[[2]string]bool // follows the devices did not take (fleet_follow.go): the next follow asks them again
 	mcpOps    mcpdedup.Deduper
+	telemetry *tooltelemetry.Component
 }
 
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
@@ -406,9 +409,8 @@ func (s *Service) fleetOn() bool { return s.devs != nil }
 // database that failed while the manager started does not leave every session the user had looked at unread.
 // restoreInteractions stays once: expiring the stale rows later would cancel the ones created since.
 //
-// ctx is the manager run's: the loops end with it. They used to run on with its cancellation taken off, so a run that
-// ended (a revoked token, a restart in place for a new binary) left them reading its closed store every 15 s and
-// telling the hub an old fleet (#16215). The one-time reads still finish when the run ends meanwhile.
+// The loops end with ctx or the service's run, whichever is first (#16215: run on, they read an ended run's closed store
+// and told the hub an old fleet), and fleet.loops waits for them. The one-time reads still finish if the run ends.
 func (s *Service) fleetStart(ctx context.Context) {
 	if !s.fleetOn() {
 		return
@@ -416,8 +418,10 @@ func (s *Service) fleetStart(ctx context.Context) {
 	once := context.WithoutCancel(ctx)
 	s.fleet.started.Do(func() {
 		s.restoreInteractions(once)
-		go s.expireLoop(ctx)
-		go s.liveLoop(ctx)
+		loops, stop := context.WithCancel(ctx)
+		context.AfterFunc(s.runCtx(), stop)
+		s.fleet.loops.Go(func() { s.expireLoop(loops) })
+		s.fleet.loops.Go(func() { s.fleetLive().Loop(loops) })
 	})
 	s.loadSeen(once)
 	s.loadEngagement(once)
@@ -506,6 +510,9 @@ func turnErrorCode(text string) string {
 	case modelretry.AccountExhausted(t):
 		// Explicit upstream account-pool exhaustion (#13372): ahead of model_route in case the message also names the model.
 		return proto.TurnErrorUpstreamUnavailable
+	case modelretry.CapacityUnavailable(t):
+		// Transient upstream model-capacity shortage (#26409): ahead of model_route in case the message also names the model.
+		return proto.TurnErrorCapacityUnavailable
 	}
 	switch models.ClassifyLauncherError(t) { // the launcher health checks' classes (launcher_health.go)
 	case models.ErrKindUsageLimit:
@@ -548,6 +555,18 @@ func sessionTurnErrorCode(c proto.Session) string {
 	// Preserve the runtime's own runtime_step_desync (#18239): its words match no other code.
 	if code == "" && runtimeStepDesync(c) {
 		return proto.TurnErrorRuntimeStepDesync
+	}
+	// Preserve the runtime's own upstream_invalid_argument over whatever the words of a 400 suggest: the runtime saw
+	// no cause in the service's answer (turn_error_desync.go).
+	if upstreamInvalidArgument(c) {
+		return proto.TurnErrorUpstreamInvalidArgument
+	}
+	// Preserve structured capacity_unavailable (#26409), including on a 503 whose words also
+	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.
+	if c.TurnErrorCode == proto.TurnErrorCapacityUnavailable &&
+		(code == "" || code == proto.TurnErrorCapacityUnavailable ||
+			(code == proto.TurnErrorModelRoute && modelretry.UpstreamServerError(c.TurnError))) {
+		return proto.TurnErrorCapacityUnavailable
 	}
 	// Preserve a node's transcript-streak upstream_unavailable code (#13372), including on a 503 whose words also
 	// matched model_route, while keeping auth, sign-in, 429 and tool-search codes ahead of it.

@@ -157,6 +157,8 @@ func init() {
 		}
 		if !h.cardAllowed(c.managerID(), p.Interaction) { // its machine moved meanwhile (dropCard)
 			h.dropCard(c.managerID(), p.Interaction.ID)
+		} else if h.isMember() && p.Interaction.Kind == proto.IxQuestion && p.Interaction.ToolName == assistantwire.ArtifactToolName {
+			h.relayMemberArtifactCardRaise(c.managerID(), p.Interaction)
 		}
 	})
 	handleBusEvent(assistantwire.EventFleetResolved, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -201,6 +203,13 @@ func init() {
 				event.Answers = p.Answers       // what "Change answer" (POST …/reanswer) starts from
 			}
 			h.broadcastInteractionResolved(ix, event)
+		}
+		if exists && current.Kind == proto.IxQuestion && current.ToolName == assistantwire.ArtifactToolName {
+			if h.isMember() {
+				h.relayMemberArtifactCardResolve(c.managerID(), id, p.CreatedAt)
+			} else {
+				h.cancelPendingArtifactStateByInteraction(c.managerID(), id)
+			}
 		}
 	})
 	handleBusEvent(assistantwire.EventFleetInteractions, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -1310,12 +1319,18 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 				h.push.settleKeylessNotify(reservation, delivered)
 			}()
 		}
-		if !h.push.claimTodoPushCard(n.RelatedKey, n.CardID) {
+		todoReservation, ok := h.push.reserveTodoPushCard(n.RelatedKey, n.CardID)
+		if !ok {
 			// The same to-do's or concern's push about the same reason/state rang and still waits on the owner.
 			return &pushOutcome{held: interceptReasonDedup}, nil
 		}
+		defer func() {
+			allowed := err == nil && out != nil && out.held == "" && out.dropped == ""
+			h.push.settleTodoPush(todoReservation, allowed)
+		}()
 		policy := pushPolicy{kind: assistantwire.NotifyPush, level: levelFor(n.Kind, n.Level), relatedKey: n.RelatedKey, notificationID: n.ID, todoID: relatedTodoID(n.RelatedKey, !n.Asked),
-			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass}
+			depth: n.Depth, track: n.Track, cardID: n.CardID, derivedLevel: n.Level == "", asked: n.Asked, mainConv: h.isMainForManager(from, n.DeviceID, n.SessionID), gateClass: n.GateClass,
+			scheduledBriefing: from == assistantwire.AssistantID && n.Asked && n.ScheduledBriefing && h.push.pushGradingOn()}
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}

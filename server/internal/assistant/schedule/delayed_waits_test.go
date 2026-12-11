@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 )
 
 // memSettingsCAS is an in-memory Revisioned settings store with compare-and-swap, enough for the delayed-wait
@@ -119,7 +120,50 @@ func fanoutDocWaits(t *testing.T, c *Component) []DelayedWait {
 	return out
 }
 
-// B-T4 (schedule layer): one unclaimed wait per (sender, target); an earlier wake_by deadline shortens the shared
+func TestMarkScheduledDispatchWatchingPersistsBaselineError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  string
+	}{
+		{name: "previous error", err: "API Error: previous turn"},
+		{name: "captured empty error", err: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newDeferredWakeComponent(t)
+			w := DelayedWait{ID: "wait-baseline", Kind: DelayedScheduledDispatch, Claim: "claim-baseline", Dispatch: &ScheduledRunDispatch{}}
+			if err := c.UpdateDelayedWaits(t.Context(), func(doc *DelayedWaitDoc) (bool, error) {
+				doc.Waits = append(doc.Waits, w)
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC()
+			run := ScheduleRun{ID: "run-baseline", At: now, Of: now, MachineID: "server", SessionID: "chat-1"}
+			baseline := scheduledrun.NewBaseline("old", true, &tc.err)
+			if err := c.markScheduledDispatchWatching(t.Context(), w.ID, w.Claim, run, "server", "", false, "", 0, baseline); err != nil {
+				t.Fatal(err)
+			}
+			doc, err := c.ReadDelayedWaits(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(doc.Waits) != 1 || doc.Waits[0].Dispatch == nil || doc.Waits[0].Dispatch.BaselineTurnErrorHash == nil {
+				t.Fatalf("persisted dispatch lost baseline error evidence: %+v", doc.Waits)
+			}
+			want := baseline.PreviousTurnErrorHash()
+			if want == nil {
+				t.Fatal("test baseline lost its error fingerprint")
+			}
+			if got := *doc.Waits[0].Dispatch.BaselineTurnErrorHash; got != *want {
+				t.Fatalf("persisted baseline error hash = %q, want %q", got, *want)
+			} else if tc.err != "" && got == tc.err {
+				t.Fatal("persisted the raw turn error instead of its fingerprint")
+			}
+		})
+	}
+}
+
+// Schedule layer: one unclaimed wait per (sender, target); an earlier wake_by deadline shortens the shared
 // binding in place and marks Replace; a later deadline never extends it; different pairs get separate waits.
 func TestPersistDeferredWakeShortensAndSharesBinding(t *testing.T) {
 	ctx := context.Background()
@@ -180,7 +224,7 @@ func TestPersistDeferredWakeShortensAndSharesBinding(t *testing.T) {
 	}
 }
 
-// B-T5 (schedule layer): a fanout-cap persistence (zero NotBefore) shortens a far deadline binding to the cap slot
+// Schedule layer: a fanout-cap persistence (zero NotBefore) shortens a far deadline binding to the cap slot
 // and clears NotBefore; conversely a deadline after an existing cap slot keeps the cap binding.
 func TestPersistDeferredWakeCapSlotIsolation(t *testing.T) {
 	ctx := context.Background()
@@ -279,7 +323,7 @@ func TestReleaseFanoutWakeWaitRespectsNotBeforeFloor(t *testing.T) {
 	}
 }
 
-// B-T7 (schedule recovery contract): RestoreDelayedWaits re-arms every unclaimed fanout wait with its exact
+// Recovery contract: RestoreDelayedWaits re-arms every unclaimed fanout wait with its exact
 // deadline (including NotBefore), and requeues a claimed fanout wait before arming it, so a manager restart does
 // not lose a wake_by deadline.
 func TestRestoreDelayedWaitsRearmsDeadlineWaits(t *testing.T) {
@@ -333,7 +377,7 @@ func TestRestoreDelayedWaitsRearmsDeadlineWaits(t *testing.T) {
 	}
 }
 
-// BUG #3 schedule side: re-arming a claimed wait at a later rearmAt must advance Fanout.NotBefore too, so
+// Schedule recovery: re-arming a claimed wait at a later rearmAt must advance Fanout.NotBefore too, so
 // keptwatch.NextSlot does not treat the stale near NotBefore as a due cap entry.
 func TestReleaseFanoutWakeWaitAdvancesNotBeforeOnRearm(t *testing.T) {
 	ctx := context.Background()
@@ -392,5 +436,25 @@ func TestPersistDeferredWakeNoChangeDoesNotWrite(t *testing.T) {
 	h.store.mu.Unlock()
 	if revAfterNoop != revAfterFirst {
 		t.Fatalf("no-change persist wrote the document: rev %d -> %d", revAfterFirst, revAfterNoop)
+	}
+}
+
+// The delayed waits' retry delays: a wait that could not be checked or dispatched is tried again 5 s later, one whose
+// release, rearm or restore failed 1 s later. A schedule's RetryWait and RecoveryWait, which the root's tests set so as
+// not to wait them out, replace them for that schedule alone.
+func TestDelayedWaitRetryDelays(t *testing.T) {
+	var c Component
+	before := time.Now()
+	for _, at := range []time.Time{DelayedWaitRetryAt(), c.delayedWaitRetryAt()} {
+		if at.Before(before.Add(5*time.Second)) || at.After(time.Now().Add(5*time.Second)) {
+			t.Fatalf("a wait is tried again %v from now, want 5s", at.Sub(before))
+		}
+	}
+	if DelayedWaitRecoveryDelay != time.Second || c.RecoveryDelay() != time.Second {
+		t.Fatalf("recovery delays %v and %v, want 1s", DelayedWaitRecoveryDelay, c.RecoveryDelay())
+	}
+	c.sched.RetryWait, c.sched.RecoveryWait = time.Millisecond, 2*time.Millisecond
+	if at := c.delayedWaitRetryAt(); at.After(time.Now().Add(time.Millisecond)) || c.RecoveryDelay() != 2*time.Millisecond {
+		t.Fatalf("the schedule's own waits: tried again %v from now, recovery %v", time.Until(at), c.RecoveryDelay())
 	}
 }

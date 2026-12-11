@@ -93,6 +93,8 @@ def todo_views():
         yield "TodoAskAnswer", f"{where}.input.answer", c["input"]["answer"]
         if "answered" in c["expected"]:
             yield "TodoAskAnswered", f"{where}.expected.answered", c["expected"]["answered"]
+    # What the owner's close replies say the task's Agent still runs (#25811), sampled with the Core Task contracts.
+    yield from task_contracts("todo-view")
 
 
 def item_detail(expected):
@@ -120,11 +122,23 @@ def counts_views():
             yield "CountsView", f"{where}.when.view", c["when"]["view"]
 
 
+def conversation_trays():
+    """(definition, sample) of every tray spec/fixtures/entries expects (#25810), and of every whole tray in
+    entries/tray/views.json."""
+    for name in ("entries/cases.json", "entries/tray/cases.json"):
+        for c in cases(name):
+            yield "ConversationTrayEntries", f"{name} {c['name']}.expected.tray", c["expected"]["tray"]
+    for c in cases("entries/tray/views.json"):
+        yield "ConversationTray", f"entries/tray/views.json {c['name']}.view", c["view"]
+
+
 def inbox_sources():
-    """(definition, sample) of every stored-source fact whose visibility rule inbox-sources pins (#17399)."""
+    """Stored-source facts and source filter options."""
     for where, c in domain_cases("inbox-sources"):
         if stored := c["input"].get("stored_sources"):
             yield "InboxStoredSources", f"{where}.input.stored_sources", stored
+        for option in c["input"].get("source_options", []):
+            yield "InboxSourceChoice", f"{where}.input.source_options", option
 
 
 def inbox_offers():
@@ -210,10 +224,19 @@ def todo_external_runs():
 
 
 def task_contracts(schema):
-    """Flat task lists, waiting reasons and external run observations for Core Task (#19908)."""
+    """Flat task lists, waiting reasons and external run observations for Core Task (#19908), and what its owner-close
+    replies say still runs (todo-view's TodoStillRunning, #25811)."""
     for where, c in domain_cases("task-contracts"):
         if c["schema"] == schema:
             yield c["expected"]["definition"], where, c["expected"]["value"]
+
+
+def capabilities_catalogs():
+    """Catalog and detail samples for the assistant's Capabilities API."""
+    for where, c in domain_cases("capabilities-catalog"):
+        for key, name in (("catalog", "CapabilityCatalog"), ("detail", "CapabilityDetail")):
+            if key in c["expected"]:
+                yield name, f"{where}.expected.{key}", c["expected"][key]
 
 
 def integrations_projections():
@@ -327,18 +350,45 @@ def card_links():
         yield c["expected"]["definition"], f"{where}.expected.value", c["expected"]["value"]
 
 
+def memory_dream_statuses():
+    for where, case in domain_cases("memory-dream"):
+        yield "MemoryDreamStatus", where, case["expected"]
+
+
+def memory_dream_proposals():
+    for where, case in domain_cases("memory-dream-proposals"):
+        yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
+
+
+def voice_lint_values():
+    for where, case in domain_cases("voice-lint"):
+        yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
+
+
+def ui_placements():
+    for c in cases("ui-placements/wire.json"):
+        for side, members in (
+            ("input", {"layout": "UIPlacementLayout", "recommendation": "UIPlacementRecommendation", "patch": "UIPlacementPatch"}),
+            ("expected", {"receipt": "UIPlacementReceipt", "invalidation": "UIPlacementInvalidation", "rejection": "UIPlacementRejection"}),
+        ):
+            for key, definition in members.items():
+                yield definition, f"{c['name']}.{side}.{key}", c[side][key]
+
+
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
+           "capabilities-catalog.schema.json": capabilities_catalogs,
            "card-actions.schema.json": card_actions,
            "card-links.schema.json": card_links,
            "criterion-evidence.schema.json": criterion_evidence,
            "device-prefs.schema.json": device_pref_frames,
            "extension-notifications.schema.json": extension_notifications,
            "extension-schedules.schema.json": extension_schedules,
-           "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
+           "agent-view.schema.json": agent_views, "collab.schema.json": collab_values, "conversation-tray.schema.json": conversation_trays,
+           "counts.schema.json": counts_views, "ids.schema.json": wire_ids,
            "hub-upgrade.schema.json": hub_upgrade_statuses,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
-           "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "machine-handoff.schema.json": machine_handoffs, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
            "recents.schema.json": recent_setups, "session-clear-support.schema.json": session_clear_support,
            "speech-setup.schema.json": speech_setups,
            "urgent-call.schema.json": urgent_call_values,
@@ -348,6 +398,8 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "todo-board.schema.json": todo_boards,
            "todo-external-run.schema.json": todo_external_runs,
            "todo-view.schema.json": todo_views, "todo-wait.schema.json": todo_waits,
+           "ui-placements.schema.json": ui_placements,
+           "voice-lint.schema.json": voice_lint_values,
            "weekly-review.schema.json": weekly_reviews}
 
 
@@ -558,6 +610,15 @@ class WireSchema(unittest.TestCase):
             self.assertGreater(count, 0, fname)
         for fname, doc in docs.items():
             self.assertEqual(sorted(set(doc["$defs"]) - reached[fname]), [], f"{fname}: definitions no sample reaches")
+
+    def test_ui_placement_scope_ids(self):
+        scope = wire_schemas()["ui-placements.schema.json"]["$defs"]["UIPlacementScope"]
+        self.assertEqual(scope["x-id"], "UIPlacementScope")
+        self.assertNotIn("enum", scope)
+        for case in cases("ui-placements/scope-ids.json"):
+            raw = case["input"]
+            with self.subTest(scope=raw):
+                self.assertEqual(re.fullmatch(scope["pattern"], raw) is not None, case["valid"])
 
     def test_places_carry_the_list_counts(self):
         for where, c in domain_cases("todo-counts"):

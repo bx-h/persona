@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -175,6 +176,21 @@ func channelReceipt(t *testing.T, store channelAdmissionStore, seq int64) db.Cha
 	return row
 }
 
+func exampleChannelSink(f *fakeHub, maxText int) *[]map[string]any {
+	var sent []map[string]any
+	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
+		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
+			Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: maxText}}}}, nil
+	})
+	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
+		var m map[string]any
+		_ = json.Unmarshal(p, &m)
+		sent = append(sent, m)
+		return map[string]any{}, nil
+	})
+	return &sent
+}
+
 // endedRunHub is a run whose turn is over (not working) and whose transcript ends on a tool result: its last words
 // are not written yet. clock moves the service's clock.
 func endedRunHub(t *testing.T) (*Service, *pagedHub, *[]map[string]any, *channel.Run, func(time.Duration)) {
@@ -185,17 +201,7 @@ func endedRunHub(t *testing.T) (*Service, *pagedHub, *[]map[string]any, *channel
 		{ID: "t2", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tu1", ToolName: "Bash"},
 		{ID: "r3", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "ok"},
 	}}
-	var sent []map[string]any
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
-			Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: 2000}}}}, nil
-	})
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		sent = append(sent, m)
-		return map[string]any{}, nil
-	})
+	sent := exampleChannelSink(f, 2000)
 	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
 	now := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
 	s.chans.now = func() time.Time { return now }
@@ -208,7 +214,7 @@ func endedRunHub(t *testing.T) (*Service, *pagedHub, *[]map[string]any, *channel
 	s.chans.st.Runs = append(s.chans.st.Runs, r)
 	s.chans.live = map[string]*chanLive{r.ID: prog}
 	s.chans.mu.Unlock()
-	return s, h, &sent, r, func(d time.Duration) { now = now.Add(d) }
+	return s, h, sent, r, func(d time.Duration) { now = now.Add(d) }
 }
 
 func sentText(sent []map[string]any) string {
@@ -438,40 +444,19 @@ func channelUpdateDetail(t *testing.T, rec *httptest.ResponseRecorder) channel.D
 	return out
 }
 
-// queuedRunHub builds a channel run whose own message never reached the conversation: the transcript
-// only holds the previous turn (its question and its closing words). status is the conversation's
-// status at check time; the run was seen working and has waited past QueuedMost.
+// queuedRunHub builds a run whose message never reached the conversation: only the previous turn is in the
+// transcript. status is the session status; the run was seen working and has waited past QueuedMost.
 func queuedRunHub(t *testing.T, status string) (*Service, *[]map[string]any, *channel.Run) {
 	t.Helper()
-	f := newFakeHub().withMachine()
-	h := &pagedHub{fakeHub: f, page: 4, full: map[string]string{}, items: []proto.Item{
+	s, h, sent, r, _ := endedRunHub(t)
+	h.items = []proto.Item{
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "上一轮的问题"},
 		{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "上一轮的收尾话"},
-	}}
-	var sent []map[string]any
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM, Source: channel.SourcePlugin,
-			Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: 200}}}}, nil
-	})
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		sent = append(sent, m)
-		return map[string]any{}, nil
-	})
-	s := withSettings(t, f, New(Options{Hub: h, Store: func() Store { return &memStore{} }, Logf: testLogf(t)}))
-	now := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
-	s.chans.now = func() time.Time { return now }
-	f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: status})
-	r := &channel.Run{ID: "examplechat_m9", Channel: "examplechat", MachineID: "server", SessionID: "s1", ReplyTo: "m9",
-		MsgIDs: []string{"wechat-9"}, Probe: "全新的排队问题", Started: now.Add(-channel.QueuedMost - time.Minute), Seen: true}
-	prog := &chanLive{mu: newChanMutex(), checking: newChanMutex(), done: make(chan struct{})}
-	s.chans.mu.Lock()
-	s.loadChannelStateLocked(context.Background())
-	s.chans.st.Runs = append(s.chans.st.Runs, r)
-	s.chans.live = map[string]*chanLive{r.ID: prog}
-	s.chans.mu.Unlock()
-	return s, &sent, r
+	}
+	r.MsgIDs, r.Probe = []string{"wechat-9"}, "全新的排队问题"
+	r.Started = s.chans.now().Add(-channel.QueuedMost - time.Minute)
+	h.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Status: status})
+	return s, sent, r
 }
 
 // feishuHub is a fake hub with the Feishu bot paired with owner (when given), recording what is posted.
@@ -877,6 +862,19 @@ func answerAgentDoneBotFeatures(ft *fleetTest, features FeishuFeatures) {
 		var m map[string]any
 		_ = json.Unmarshal(p, &m)
 		return map[string]any{"message_id": "om_done"}, nil
+	})
+}
+
+// runAgentDoneBubble runs fn as t's subtest name on a newFleetTest with fastDone in a synctest bubble: the finished
+// push's delay and the windows that are to see no card pass on its clock, so a card posted late still lands in them.
+func runAgentDoneBubble(t *testing.T, name string, fn func(t *testing.T, ft *fleetTest)) {
+	t.Run(name, func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ft := newFleetTest(t)
+			endFleetQueue(t, ft.s)
+			fastDone(ft)
+			fn(t, ft)
+		})
 	})
 }
 

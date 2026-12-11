@@ -57,8 +57,11 @@ func (h *Hub) routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", h.health)
 	mux.HandleFunc("GET /api/v1/ready", h.ready)
 	mux.HandleFunc("GET /api/v1/health/deep", h.healthDeep)
-	h.passwordLoginRoutes(mux)
-	h.browserLoginRoutes(mux)
+	mux.HandleFunc("GET /healthz", h.healthz)
+	passwordAPI := h.passwordLoginHandler()
+	browserAPI := h.browserLoginHandler()
+	h.registerPasswordLoginRoutes(mux, passwordAPI)
+	h.registerBrowserLoginRoutes(mux, browserAPI)
 	h.extensionLoopbackAuthRoutes(mux)
 	api := http.NewServeMux()
 	h.apiMux = api
@@ -71,8 +74,8 @@ func (h *Hub) routes() http.Handler {
 			routes(api)
 		}
 	}
-	register(h.recoveryRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes, h.machineRemoveRoutes)
-	register(h.deviceRoutesRelayed, h.sharingRoutes, h.reviewOwnerRoutes, h.artifactRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
+	register(h.changelogRoutes, h.recoveryRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes, h.machineRemoveRoutes)
+	register(h.deviceRoutesRelayed, h.sharingRoutes, h.sharingSiteRoutes, h.reviewOwnerRoutes, h.artifactRoutes, h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
 	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
 		h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
@@ -96,16 +99,17 @@ func (h *Hub) routes() http.Handler {
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
 	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
-	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes)
+	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
 	register(h.personaRoutes, h.lookRoutes, h.lookUploadRoutes)
-	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed)
+	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
 	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.previewRoutes, h.pairRoutes)
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
+	register(h.componentRoutes)
 	// Members check ingress before forwarding to the center's shared API.
 	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
 	h.mesh.localAuthedAPI.Store(authedAPI)
-	centerAPI := h.centerArtifacts(h.centerSharing(h.auth(authedAPI)))
+	centerAPI := h.centerSignInIdentity(h.centerBrowserLogin(browserAPI, h.centerPasswordLogin(passwordAPI, h.centerArtifacts(h.centerSharing(h.auth(authedAPI))))))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
 	h.busRoutes(mux)
@@ -202,9 +206,17 @@ func (h *Hub) authFailed(r *http.Request, extension bool) int {
 // authFailure is what every failed credential from the internet goes through, once the credential has been checked
 // (#25557): a blocked source or proxy is refused 429 (refused true, the response written); otherwise the failure is
 // counted and failures is the source's count for the caller's refusal. Requests that are not public, and those a mesh
-// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here.
-func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool) (failures int, refused bool) {
-	if _, forwarded := forwardedOf(r); forwarded || h.sourceOf(r) != sourcePublic {
+// member forwarded (it counts them itself, peer_http.go memberForward), are neither refused nor counted here. presented:
+// the request carried a credential this hub read and refused (not a request without one); only then is the member
+// told to count it (peerAuthRefused).
+func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension, presented bool) (failures int, refused bool) {
+	if _, forwarded := forwardedOf(r); forwarded {
+		if presented {
+			notePeerAuthRefused(r.Context())
+		}
+		return 0, false
+	}
+	if h.sourceOf(r) != sourcePublic {
 		return 0, false
 	}
 	if h.authRateLimited(w, r, extension) {
@@ -215,9 +227,29 @@ func (h *Hub) authFailure(w http.ResponseWriter, r *http.Request, extension bool
 
 func (h *Hub) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == extwire.ComponentNotifyPath &&
+			strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+busTokenPrefix) {
+			ident, ok := h.busCaller(w, r, bus.RoleComponent)
+			if ok {
+				w.Header().Set("Cache-Control", "no-store")
+				p := principal{ID: ident.ID, Name: ident.Name, Role: ident.Role}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+			}
+			return
+		}
 		public := h.sourceOf(r) == sourcePublic
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if tok == "" {
+		wsSubTok, r2, hasWSSubTok := extractWSSubprotocolToken(r)
+		if hasWSSubTok {
+			r = r2
+			if tok == "" {
+				tok = wsSubTok
+			}
+		}
+		signedAuth := false
+		if tok == "" && hasQueryParam(r.URL.RawQuery, urlSignParam) {
+			signedAuth = true
+		} else if tok == "" && !hasWSSubTok {
 			tok = r.URL.Query().Get("token")
 		}
 		if tok == "" && isReadOnlySessionsRoute(r.URL.Path) {
@@ -254,6 +286,13 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		var ok, sure bool
 		if forwardedLocal(r) {
 			p, ok = principal{Role: roleFull}, true
+		} else if signedAuth {
+			var err error
+			if p, ok, err = h.verifySignedURL(r); err != nil {
+				retryAfter(w, 5*time.Second)
+				h.securityError(w, r, http.StatusServiceUnavailable, codeTokenStoreUnavailable, 0)
+				return
+			}
 		} else if ext {
 			p, ok, p.extOpens, p.extScope, sure = h.authorizeExtension(r.Context(), tok, r)
 		} else {
@@ -272,7 +311,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		if !ok {
-			failures, refused := h.authFailure(w, r, ext)
+			failures, refused := h.authFailure(w, r, ext, tok != "" || signedAuth)
 			if refused {
 				return
 			}
@@ -312,7 +351,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 					h.securityError(w, r, http.StatusTooManyRequests, codeProofBusy, 0)
 					return
 				default:
-					failures, refused := h.authFailure(w, r, ext)
+					failures, refused := h.authFailure(w, r, ext, true)
 					if refused {
 						return
 					}
@@ -365,7 +404,11 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		notePeerAuth(r.Context(), p)
-		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
+		ctx := context.WithValue(r.Context(), principalKey{}, p)
+		if signedAuth {
+			ctx = context.WithValue(ctx, signedURLKey{}, true)
+		}
+		r = r.WithContext(ctx)
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
 			defer cancel()
@@ -375,8 +418,13 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			defer cancel()
 			r = r.WithContext(ctx)
 		}
-		// Live responses default to no-store. Media can opt back into caching.
-		w.Header().Set("Cache-Control", "no-store")
+		// Live responses default to no-store. Media can opt back into caching unless authenticated by a short-lived signed URL.
+		if signedAuth {
+			w.Header().Set("Cache-Control", signedNoStoreHeader)
+			w = &signedNoStoreWriter{ResponseWriter: w}
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		h.observeClientRequest(next, w, r, p)
 	})
 }
@@ -897,6 +945,17 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		query.Del("v")
 		w.Header().Set("Cache-Control", "private, no-store")
 		u := *r.URL
+		if signedURLOf(r.Context()) {
+			query.Del(urlSignParam)
+			u.RawQuery = query.Encode()
+			signed, _, signErr := h.signURLForPrincipal(principalOf(r.Context()), u.RequestURI(), time.Now().UTC())
+			if signErr != nil {
+				writeErr(w, http.StatusForbidden, signErr)
+				return
+			}
+			http.Redirect(w, r, signed, http.StatusFound)
+			return
+		}
 		u.RawQuery = query.Encode()
 		http.Redirect(w, r, u.RequestURI(), http.StatusFound)
 		return
@@ -931,6 +990,9 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 		}
 		tag = fmt.Sprintf("%q", fmt.Sprintf("original-%s-%s", contentType, img.ContentVersion()))
 	}
+	if signedURLOf(r.Context()) {
+		cache = signedNoStoreHeader
+	}
 	w.Header().Set("Cache-Control", cache)
 	w.Header().Set("ETag", tag)
 	if tagMatches(r.Header.Values("If-None-Match"), tag) {
@@ -951,7 +1013,11 @@ func (h *Hub) sessionVisualization(w http.ResponseWriter, r *http.Request, m *Ma
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Content-Disposition", "attachment")
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	vizCache := "private, max-age=31536000, immutable"
+	if signedURLOf(r.Context()) {
+		vizCache = signedNoStoreHeader
+	}
+	w.Header().Set("Cache-Control", vizCache)
 	_, _ = w.Write([]byte(html))
 }
 
@@ -1594,7 +1660,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		var started *assistantwire.StartedSession
 		if p.ResumeSessionID == "" && res.Session.SessionID != "" && res.Session.SourceKind == proto.SourceClaudeDesktop {
 			// Seeded under a placeholder title (node/claudedesktop_new.go): the manager names it from what the start
-			// asked, off the start's path (assistant/desktop_start_naming.go, #13728).
+			// asked, off the start's path (assistant/agentnaming/desktop_start_naming.go, #13728).
 			started = &assistantwire.StartedSession{SessionID: assistantwire.AgentSessionID(res.Session.SessionID),
 				Title: res.Session.Title, NameFrom: cutNameFrom(nameFrom)}
 		}
@@ -1694,6 +1760,18 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			// After the link, so the manager finds the task when the relay delivers it.
 			recordFirstInput()
 		}
+	}
+	if firstInput && !handoff && !hasSubagent && replay == nil && personSent(r.Context()) && res.Session.SessionID != "" {
+		// A first message that goes in with the start is the owner speaking, as one sent after the start is (send.go):
+		// the manager takes it as the owner's activity in the session (last_user_msg_at among it, which keeps it in
+		// Agents Highlights). Only a start the owner makes now: a held start played again when its computer is back may
+		// come hours later, while they are away. The assistant's own starts come as device calls and never pass here.
+		h.asstOf(h.sessionOwner(m.cfg.ID, res.Session.SessionID)).userSpoke(context.WithoutCancel(r.Context()),
+			assistantwire.UserSpokeParams{
+				SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: res.Session.SessionID},
+				At:         time.Now().UTC(),
+				Sender:     assistantwire.UserSpokeSenderPerson,
+			})
 	}
 	if poolReservation != "" {
 		if async && res.Session.SessionID != "" && res.Session.Starting && (!listed || namingSession.Starting) {
@@ -2388,7 +2466,13 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.wsHandlers.Done()
 	upgrade := &wsUpgrade{ResponseWriter: w}
-	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	// Independent deflate per message (RFC 7692) shrinks JSON broadcasts like sessions and task_plan
+	// without keeping per-socket compression windows in memory; clients that do not advertise it fall back to plain frames.
+	conn, err := websocket.Accept(upgrade, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		Subprotocols:       []string{wsAuthSubprotocol},
+		CompressionMode:    websocket.CompressionNoContextTakeover,
+	})
 	if err != nil {
 		return
 	}
@@ -2589,13 +2673,19 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		Epoch         string          `json:"epoch"`
 		AfterSeq      int             `json:"after_seq"`
 		Manual        bool            `json:"manual"` // seen: the user pressed Mark as read (#7356)
+
+		RequestID      string `json:"request_id"`
+		LocalMachineID string `json:"local_machine_id"`
+		Nonce          string `json:"nonce"`
+
 		// terminal_subscribe, terminal_input: the grid the app drives the terminal at (docs/integrations/terminal.md)
-		Control  *termCtl `json:"control"`
-		Takeover bool     `json:"takeover"`
-		Fit      bool     `json:"fit"`
-		Text     string   `json:"text"`
-		Scroll   int      `json:"scroll"`
-		At       []int    `json:"at"`
+		Control  *termCtl                `json:"control"`
+		Takeover bool                    `json:"takeover"`
+		Fit      bool                    `json:"fit"`
+		Pace     devicewire.TerminalPace `json:"pace"`
+		Text     string                  `json:"text"`
+		Scroll   int                     `json:"scroll"`
+		At       []int                   `json:"at"`
 		// terminal_input: a tap on a terminal the app drives, at a cell of its screen ([column, row], 0-based)
 		Click []int `json:"click"`
 		// fs_watch: the folders of machine_id this browser has open, and whether it shows cwd's Git status (fswatch.go)
@@ -2648,7 +2738,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			msg.Control, msg.Takeover = nil, false
 			c.sendTerm(termControlMessage(msg.MachineID, msg.SessionID, "unsupported", nil, i18n.T(c.lang(), "hub-http.watch_only")))
 		}
-		h.terminalSubscribeFit(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover, msg.Fit && msg.Control != nil)
+		h.terminalSubscribeFit(ctx, c, msg.MachineID, msg.SessionID, msg.Epoch, msg.AfterSeq, msg.Control, msg.Takeover, msg.Fit && msg.Control != nil, msg.Pace)
 	case "terminal_input":
 		h.terminalInput(c, msg.MachineID, msg.SessionID, msg.Text, msg.Control, msg.Scroll, msg.At)
 		if len(msg.Click) == 2 {
@@ -2659,6 +2749,10 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		}
 	case "terminal_unsubscribe":
 		h.terminalUnsubscribe(c, msg.MachineID, msg.SessionID)
+	case "terminal_output_auth":
+		h.terminalOutputAuth(ctx, c, msg.MachineID, msg.SessionID, msg.LocalMachineID, msg.Nonce)
+	case "terminal_replay":
+		h.terminalReplay(c, msg.MachineID, msg.SessionID, msg.RequestID, msg.Epoch, msg.AfterSeq)
 	case "fs_watch": // #2439: full devices only, like listing the folders (an answer-only device cannot)
 		if c.role != roleFull {
 			return

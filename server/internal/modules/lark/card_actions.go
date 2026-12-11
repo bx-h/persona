@@ -627,18 +627,45 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			} else if strings.TrimSpace(a.Str("sender")) != "" {
 				return toast("error", i18n.T(l, "assistant-feishu_cards.sender_invalid"))
 			}
+			if always && ix.HasVoiceLintHardBlocks() {
+				return toast("warning", i18n.T(l, "assistant-feishu_cards.voice_lint_ack_required"))
+			}
 			edited, toastResp := resolvePermissionEditedText(l, ix, a, always)
 			if toastResp != nil {
 				return toastResp
 			}
-			r.Allow, r.Always, r.EditedText = &yes, always, edited
+			ack := strings.TrimSpace(a.Str("ack_hard_blocks")) == "ack" || a.Str("ack_hard_blocks") == "1"
+			if ix.HasVoiceLintHardBlocks() && edited == "" && !ack {
+				return toast("warning", i18n.T(l, "assistant-feishu_cards.voice_lint_ack_required"))
+			}
+			editReason, toastResp := resolvePermissionEditReason(l, a, true, edited != "")
+			if toastResp != nil {
+				return toastResp
+			}
+			r.Allow, r.Always, r.EditedText, r.AckHardBlocks, r.EditReason = &yes, always, edited, ack, editReason
+			if ix.DraftSHA256 != "" || ix.LintReport != nil {
+				effective := ix.EditableText
+				if edited != "" {
+					effective = edited
+				}
+				if effective != "" {
+					r.ApprovedTextSHA256 = proto.DraftSHA256(effective)
+				} else if ix.DraftSHA256 != "" {
+					r.ApprovedTextSHA256 = ix.DraftSHA256
+				}
+			}
 			if r.EditedText != "" && !r.PlainAllowWithEditedText() {
 				return toast("error", i18n.T(l, "assistant-feishu_cards.edited_text_invalid"))
 			}
 		} else {
 			// Deny never carries SelectedSender, EditedText, or Always.
+			editReason, toastResp := resolvePermissionEditReason(l, a, false, false)
+			if toastResp != nil {
+				return toastResp
+			}
 			r.Allow = &no
 			r.Message = strings.TrimSpace(a.Form("deny_reason"))
+			r.EditReason = editReason
 		}
 	case ix.Kind == proto.IxScreen && a.Str("opt") != "":
 		r.Option = a.Str("opt")
@@ -652,6 +679,11 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 		r.Keys = []string{a.Str("keys")}
 	default:
 		return toast("error", i18n.T(l, "assistant-feishu_cards.unknown_action"))
+	}
+	// Keep queued questions in the ledger. Their terminal event owns the card edit,
+	// even when it races ahead of the resolve response.
+	if ix.CanQueueAnswer && ix.Kind == proto.IxQuestion && !r.Dismiss {
+		return s.submitQuestionFromCard(ctx, ix, r, action, feishuTarget{ChatID: strings.TrimSpace(a.Context.ChatID)}, a.Context.MessageID)
 	}
 	// This card is closed by the answer below, not again when the interaction ends.
 	// The occurrence check makes the optimistic removal a compare-and-swap: a
@@ -672,8 +704,8 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		ok, err := s.h.ResolveInteractionAt(rctx, id, r, action, expected)
-		done <- outcome{ok, err}
+		receipt, err := s.h.ResolveInteractionAt(rctx, id, r, action, expected)
+		done <- outcome{receipt.OK, err}
 	}()
 	select {
 	case o := <-done:
@@ -730,6 +762,75 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			}
 		}()
 		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	}
+}
+
+// A slow delivery outlives Feishu's callback. An eventual error still reaches the
+// person who tapped. Only interaction.ended edits the original question card.
+func (s core) submitQuestionFromCard(ctx context.Context, ix proto.Interaction, r proto.Resolution, action string, target feishuTarget, messageID string) *botcard.CardResponse {
+	baseCtx := context.WithoutCancel(ctx)
+	done := make(chan *botcard.CardResponse, 1)
+	s.t.workers.Add(1)
+	go func() {
+		defer s.t.workers.Done()
+		defer close(done)
+		cctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+		defer cancel()
+		done <- s.submitQueueableQuestion(cctx, ix, r, action)
+	}()
+	timer := time.NewTimer(s.timing("card_answer_wait"))
+	defer timer.Stop()
+	handOff := func() *botcard.CardResponse {
+		s.t.workers.Add(1)
+		go func() {
+			defer s.t.workers.Done()
+			resp, ok := <-done
+			if ok && resp != nil && resp.Toast != nil && resp.Toast.Type == "error" && messageID != "" {
+				nctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+				defer cancel()
+				s.botNoteTo(nctx, target, messageID, resp.Toast.Content)
+			}
+		}()
+		return toast("info", i18n.T(s.botLang(ctx), "assistant-feishu_cards.working_on_it"))
+	}
+	select {
+	case resp, ok := <-done:
+		if ctx.Err() != nil {
+			if ok && resp != nil && resp.Toast != nil && resp.Toast.Type == "error" && messageID != "" {
+				s.t.workers.Add(1)
+				go func() {
+					defer s.t.workers.Done()
+					nctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+					defer cancel()
+					s.botNoteTo(nctx, target, messageID, resp.Toast.Content)
+				}()
+			}
+			return toast("info", i18n.T(s.botLang(ctx), "assistant-feishu_cards.working_on_it"))
+		}
+		return resp
+	case <-ctx.Done():
+		return handOff()
+	case <-timer.C:
+		return handOff()
+	}
+}
+
+func (s core) submitQueueableQuestion(ctx context.Context, ix proto.Interaction, r proto.Resolution, action string) *botcard.CardResponse {
+	l := s.botLang(ctx)
+	var occurrence *time.Time
+	if !ix.CreatedAt.IsZero() {
+		occurrence = &ix.CreatedAt
+	}
+	receipt, err := s.h.ResolveInteractionAt(ctx, ix.ID, r, action, occurrence)
+	switch {
+	case err != nil:
+		return toast("error", localizeCardResolveError(l, err, 120))
+	case !receipt.OK:
+		return toast("info", s.h.EndedText(l, string(receipt.Status), "assistant-feishu_cards.already_handled"))
+	case receipt.Status == assistantwire.InteractionResolveStatusQueued:
+		return toast("info", i18n.T(l, "assistant-codex_delivery.awaiting_receipt"))
+	default:
+		return toast("success", s.h.ResolutionText(l, ix, r))
 	}
 }
 
@@ -803,6 +904,21 @@ func resolvePermissionEditedText(l i18n.Lang, ix proto.Interaction, a *botcard.C
 	return edited, nil
 }
 
+func resolvePermissionEditReason(l i18n.Lang, a *botcard.CardAction, isAllow, hasEditedText bool) (proto.VoiceLintEditReason, *botcard.CardResponse) {
+	raw := strings.TrimSpace(a.Str("edit_reason"))
+	if raw == "" {
+		return "", nil
+	}
+	reason := proto.VoiceLintEditReason(raw)
+	if !reason.Valid() {
+		return "", toast("error", i18n.T(l, "assistant-feishu_cards.edit_reason_invalid"))
+	}
+	if isAllow && !hasEditedText {
+		return "", toast("warning", i18n.T(l, "assistant-feishu_cards.edit_reason_requires_edit"))
+	}
+	return reason, nil
+}
+
 // localizeCardResolveError maps known raw backend permission/outbound Go error strings to friendly localized
 // Feishu toast messages instead of surfacing raw English Go errors to end users.
 func localizeCardResolveError(l i18n.Lang, err error, maxRunes int) string {
@@ -810,7 +926,7 @@ func localizeCardResolveError(l i18n.Lang, err error, maxRunes int) string {
 		return ""
 	}
 	msg := strings.TrimSpace(i18n.Localize(err, l))
-	low := strings.ToLower(msg)
+	low := strings.ToLower(strings.TrimSpace(i18n.Localize(err, i18n.En)))
 	switch {
 	case strings.Contains(low, "selected_sender is invalid or unavailable"),
 		strings.Contains(low, "selected sender is unavailable"):
@@ -823,6 +939,18 @@ func localizeCardResolveError(l i18n.Lang, err error, maxRunes int) string {
 		strings.Contains(low, "edited message text must be valid utf-8"),
 		strings.Contains(low, "invalid mention in message_send"):
 		return i18n.T(l, "assistant-feishu_cards.edited_text_invalid")
+	case strings.Contains(low, "voice_lint_ack_required"),
+		strings.Contains(low, "review and confirm the highlighted warnings"),
+		strings.Contains(low, "review and acknowledge the highlighted fact warnings"):
+		return i18n.T(l, "assistant-feishu_cards.voice_lint_ack_required")
+	case strings.Contains(low, "approved_text_mismatch"),
+		strings.Contains(low, "approved text did not match the latest draft"),
+		strings.Contains(low, "approved text did not match the draft on this card"):
+		return i18n.T(l, "assistant-feishu_cards.approved_text_mismatch")
+	case strings.Contains(low, "invalid_edit_reason"),
+		strings.Contains(low, "edit reason is invalid"),
+		strings.Contains(low, "invalid edit reason"):
+		return i18n.T(l, "assistant-feishu_cards.edit_reason_invalid")
 	case strings.Contains(low, "permission resolution requires allow"):
 		return i18n.T(l, "assistant-feishu_cards.unknown_action")
 	}

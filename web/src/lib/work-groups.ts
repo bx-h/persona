@@ -6,6 +6,7 @@
 
 import { t } from "../i18n";
 import { isChildSessionStep } from "./child-cards";
+import { readPersonaToolCall } from "./persona-tool-call";
 import { toolLabel, type Step } from "./turns";
 import type { Item } from "./types";
 
@@ -45,6 +46,7 @@ interface WorkGroupOptions {
   interrupted?: boolean;
   /** Read the tail group's disclosure state when deciding where to show interleaved narration. */
   isOpen?: (group: WorkGroupNode) => boolean;
+  collaborationRoles?: boolean;
 }
 
 /** History that was never loaded between two steps: further apart than this, they do not share a group. */
@@ -53,6 +55,20 @@ const HISTORY_GAP_MS = 30 * 60 * 1000;
 const AGENT_TOOLS = new Set(["Task", "Agent"]);
 const PLAN_TOOLS = new Set(["TodoWrite"]);
 
+export function collaborationHandle(use: Item): string | undefined {
+  const { bareName: tool, input: args } = readPersonaToolCall(use);
+  if (tool === "task_spawn") return roleHandle(args?.tier) ?? "";
+  if (tool === "agent_start") return roleHandle(args?.tier);
+  if (tool === "task_plan" && Array.isArray(args?.tasks) && args.tasks.length === 1) {
+    return roleHandle(args.tasks[0]?.tier);
+  }
+}
+
+function roleHandle(value: unknown): string | undefined {
+  return typeof value === "string" && /^@?[a-z0-9_-]+$/.test(value) ? value.replace(/^@/, "") : undefined;
+}
+
+export const isCollaborationStep = (s: Step): s is ToolStep => s.kind === "tool" && collaborationHandle(s.use) !== undefined;
 export const isAgentStep = (s: Step): boolean => s.kind === "tool" && AGENT_TOOLS.has(s.use.tool_name ?? "");
 export const isPlanStep = (s: Step): boolean => s.kind === "tool" && PLAN_TOOLS.has(s.use.tool_name ?? "");
 /** Claude Code's Workflow call (#3434): its run's card where the hub lists the run, else the row it always was. */
@@ -167,18 +183,24 @@ function timeline(work: Step[], answer: Step | undefined, turnStart: number | nu
 
 /** One summary plus one text slot, irrespective of tool kind, text length or Markdown shape.
  *  A streamed text segment supersedes the persisted text, but the persisted words remain inspectable in the summary. */
-function groupTurn(items: Step[], turnStart: number | null, { live, streaming, identity, interrupted, isOpen }: WorkGroupOptions): WorkNode[] {
+function groupTurn(items: Step[], turnStart: number | null, { live, streaming, identity, interrupted, isOpen, collaborationRoles }: WorkGroupOptions): WorkNode[] {
+  const roles = collaborationRoles ? new Set(items.filter(isCollaborationStep)) : undefined;
   let latest = -1;
   items.forEach((s, i) => isAnswer(s) && (latest = i));
   // a visualization after the words is the response itself, not work that came after it
-  const interleaved = latest >= 0 && items.slice(latest + 1).some((s) => s.kind !== "text" && !isVisualizationStep(s));
+  const interleaved = latest >= 0 && items.slice(latest + 1).some((s) => s.kind !== "text" && !isVisualizationStep(s) && !(s.kind === "tool" && roles?.has(s)));
   const work: Step[] = [];
   const kept: WorkNode[] = [];
+  let groupAt: number | undefined;
   for (let i = 0; i < items.length; i++) {
     const s = items[i];
     if (i === latest && !interleaved) continue;
-    if (isCompactStep(s) || isVisualizationStep(s)) kept.push({ kind: "step", step: s });
-    else work.push(s);
+    if (isCompactStep(s) || isVisualizationStep(s) || (s.kind === "tool" && roles?.has(s))) {
+      kept.push({ kind: "step", step: s });
+    } else {
+      groupAt ??= kept.length;
+      work.push(s);
+    }
   }
   const answer = latest >= 0 ? items[latest] : undefined;
   const retired = streaming && !interleaved ? answer : undefined;
@@ -207,7 +229,10 @@ function groupTurn(items: Step[], turnStart: number | null, { live, streaming, i
     const end = items.reduce((latest, s) => Math.max(latest, stepEnd(s) ?? latest), group.startedAt);
     group.durationMs = Math.max(0, end - group.startedAt);
   }
-  return [...(group ? [group] : []), ...kept, ...(tail ? [{ kind: "step" as const, step: tail }] : [])];
+  // Roles keep their order around the first ordinary work step while that turn still has one work disclosure.
+  if (group) kept.splice(roles?.size ? groupAt ?? kept.length : 0, 0, group);
+  if (tail) kept.push({ kind: "step", step: tail });
+  return kept;
 }
 
 /** A thought without words (Claude Code writes most of them so) says nothing: it is no step of the work, as in cindy
@@ -222,7 +247,7 @@ export function workBlocks(steps: Step[], opts: WorkGroupOptions): WorkNode[] {
   let prevEnd = turnStart;
   const flush = (activeTail: boolean) => {
     if (!turn.length) return;
-    out.push(...groupTurn(turn, turnStart, activeTail ? opts : { live: false }));
+    out.push(...groupTurn(turn, turnStart, activeTail ? opts : { live: false, collaborationRoles: opts.collaborationRoles }));
     turn = [];
   };
   for (const s of steps) {
@@ -426,7 +451,7 @@ export function actionSummary(g: WorkGroupNode): { text: string; icon: string | 
   for (const child of g.children) {
     if (child.kind !== "step" || child.step.kind !== "tool") continue;
     const use = child.step.use;
-    const name = use.tool_name ?? "";
+    const { name = "", input } = readPersonaToolCall(use);
     const kind = name === "Read" ? "read" : ["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(name) ? "edit" : ["Bash", "exec_command", "shell", "PowerShell"].includes(name) ? "run" : ["Grep", "Glob", "WebSearch"].includes(name) ? "search" : name;
     let entry = kinds.get(kind);
     if (!entry) {
@@ -434,7 +459,7 @@ export function actionSummary(g: WorkGroupNode): { text: string; icon: string | 
       entry = { count: 0, paths: new Set(), icon: known ? (kind === "edit" ? "write" : kind === "run" ? "terminal" : kind) : "tool", ...(known ? { key: `lib-work-groups.actions_${kind}` } : { label: toolLabel(name) }) };
       kinds.set(kind, entry);
     }
-    const path = (use.tool_input as Record<string, unknown> | undefined)?.file_path;
+    const path = input?.file_path;
     if ((kind === "read" || kind === "edit") && typeof path === "string" && path) {
       if (entry.paths.has(path)) continue;
       entry.paths.add(path);

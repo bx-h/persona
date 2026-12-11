@@ -9,11 +9,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
-	"github.com/nwverse/persona/server/internal/assistant/closedtasks"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 // defaultTrueBool decodes an optional JSON boolean that defaults to true when omitted or null.
@@ -42,21 +43,23 @@ func (b *defaultTrueBool) UnmarshalJSON(data []byte) error {
 type ownConfig struct {
 	ProjectReview projectReviewConfig `json:"project_review"`
 	Assistant     *struct {
-		Owner                         *string                  `json:"owner"`
-		Notes                         *string                  `json:"notes"`
-		Machine                       *string                  `json:"machine"`
-		Launcher                      *string                  `json:"launcher"`
-		MemoryDreaming                bool                     `json:"memory_dreaming"`
-		CompleteAgentlessTodos        bool                     `json:"complete_agentless_todos"`
-		AutoApproveReversibleSettings bool                     `json:"auto_approve_reversible_settings"`
-		SupervisionBatchMinutes       *int                     `json:"supervision_batch_minutes"`
-		TaskExecutionWaitSeconds      *int                     `json:"task_execution_wait_seconds"`
-		TaskExecutionLegacyFallback   *bool                    `json:"task_execution_legacy_fallback"`
-		NodeUpdateHandoffGraceSeconds *int                     `json:"node_update_handoff_grace_seconds"`
-		ClosedWorktreeTTLHours        *int                     `json:"closed_worktree_ttl_hours"`
-		AssistantRewindEnabled        defaultTrueBool          `json:"assistant_rewind_enabled"`
-		CommandGate                   *proto.CommandGatePolicy `json:"command_gate,omitempty"`
-		AutoFreshSegment              *segmentrotate.Config    `json:"auto_fresh_segment,omitempty"`
+		Owner                         *string                     `json:"owner"`
+		Notes                         *string                     `json:"notes"`
+		Machine                       *string                     `json:"machine"`
+		Launcher                      *string                     `json:"launcher"`
+		MemoryDreaming                bool                        `json:"memory_dreaming"`
+		OutboundVoiceGate             proto.OutboundVoiceGateMode `json:"outbound_voice_gate"`
+		CompleteAgentlessTodos        bool                        `json:"complete_agentless_todos"`
+		AutoApproveReversibleSettings bool                        `json:"auto_approve_reversible_settings"`
+		InternalFleetAutonomy         bool                        `json:"internal_fleet_autonomy"`
+		SupervisionBatchMinutes       *int                        `json:"supervision_batch_minutes"`
+		TaskExecutionWaitSeconds      *int                        `json:"task_execution_wait_seconds"`
+		TaskExecutionLegacyFallback   *bool                       `json:"task_execution_legacy_fallback"`
+		NodeUpdateHandoffGraceSeconds *int                        `json:"node_update_handoff_grace_seconds"`
+		ClosedWorktreeTTLHours        *int                        `json:"closed_worktree_ttl_hours"`
+		AssistantRewindEnabled        defaultTrueBool             `json:"assistant_rewind_enabled"`
+		CommandGate                   *proto.CommandGatePolicy    `json:"command_gate,omitempty"`
+		AutoFreshSegment              *segmentrotate.Config       `json:"auto_fresh_segment,omitempty"`
 	} `json:"assistant"`
 	Agents *assistantwire.AgentsConfig `json:"agents"`
 	KB     *struct {
@@ -64,6 +67,8 @@ type ownConfig struct {
 		Enabled        *bool                          `json:"enabled"`
 		TextDays       int                            `json:"text_days"`
 		AttachmentDays int                            `json:"attachment_days"`
+		TrashDays      int                            `json:"trash_days"`
+		SelectDays     int                            `json:"select_days"`
 		AI             *aiwire.Config                 `json:"ai"`
 		ExtraDirs      []string                       `json:"extra_dirs"`
 		RemoteFolders  []assistantwire.KBRemoteFolder `json:"remote_folders"`
@@ -102,7 +107,7 @@ func readOwnConfig(file string) (ownConfig, error) {
 		return c, nil
 	}
 	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled", "assistant.command_gate", "assistant.auto_fresh_segment",
-		"assistant.closed_worktree_ttl_hours")
+		"assistant.closed_worktree_ttl_hours", "assistant.internal_fleet_autonomy", "assistant.sota_tool_surface", "assistant.write_boundary")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return c, nil
@@ -112,7 +117,14 @@ func readOwnConfig(file string) (ownConfig, error) {
 	if err := json.Unmarshal(b, &c); err != nil {
 		return c, err
 	}
+	if _, err := commandgate.DecodeFeatures(b); err != nil {
+		return c, err
+	}
 	if a := c.Assistant; a != nil {
+		a.OutboundVoiceGate = proto.OutboundVoiceGateMode(strings.TrimSpace(string(a.OutboundVoiceGate)))
+		if a.OutboundVoiceGate != "" && !a.OutboundVoiceGate.Valid() {
+			return c, fmt.Errorf("assistant.outbound_voice_gate must be off, advisory or strict")
+		}
 		if a.SupervisionBatchMinutes != nil {
 			if minutes := *a.SupervisionBatchMinutes; minutes < 0 || minutes > maxSupervisionBatchMinutes {
 				return c, fmt.Errorf("assistant.supervision_batch_minutes must be between 0 and %d", maxSupervisionBatchMinutes)
@@ -124,13 +136,16 @@ func readOwnConfig(file string) (ownConfig, error) {
 		if a.NodeUpdateHandoffGraceSeconds != nil && (*a.NodeUpdateHandoffGraceSeconds < 0 || *a.NodeUpdateHandoffGraceSeconds > proto.MaxNodeUpdateHandoffGraceSeconds) {
 			return c, fmt.Errorf("assistant.node_update_handoff_grace_seconds must be between 0 and %d", proto.MaxNodeUpdateHandoffGraceSeconds)
 		}
-		if a.ClosedWorktreeTTLHours != nil && (*a.ClosedWorktreeTTLHours < 0 || *a.ClosedWorktreeTTLHours > closedtasks.MaxWorktreeTTLHours) {
-			return c, fmt.Errorf("assistant.closed_worktree_ttl_hours must be between 0 and %d", closedtasks.MaxWorktreeTTLHours)
+		if a.ClosedWorktreeTTLHours != nil && (*a.ClosedWorktreeTTLHours < 0 || *a.ClosedWorktreeTTLHours > taskworkspace.MaxRetentionHours) {
+			return c, fmt.Errorf("assistant.closed_worktree_ttl_hours must be between 0 and %d", taskworkspace.MaxRetentionHours)
 		}
 		if a.AutoFreshSegment != nil {
 			if err := a.AutoFreshSegment.Validate(); err != nil {
 				return c, err
 			}
+		}
+		if err := commandgate.Validate(a.CommandGate); err != nil {
+			return c, err
 		}
 	}
 	return c, c.ProjectReview.validate()
@@ -141,8 +156,10 @@ func (c ownConfig) over(h Hello) Hello {
 	// This approval bypass is manager-file-only: unlike legacy hello sections, a missing assistant section must not
 	// preserve a value supplied by the hub.
 	h.Assistant.AutoApproveReversibleSettings = c.Assistant != nil && c.Assistant.AutoApproveReversibleSettings
+	h.Assistant.InternalFleetAutonomy = c.Assistant != nil && c.Assistant.InternalFleetAutonomy
 	if a := c.Assistant; a != nil {
 		h.Assistant.MemoryDreaming = a.MemoryDreaming
+		h.Assistant.OutboundVoiceGate = a.OutboundVoiceGate
 		h.Assistant.CompleteAgentlessTodos = a.CompleteAgentlessTodos
 		if a.SupervisionBatchMinutes != nil {
 			h.Assistant.SupervisionBatchMinutes = a.SupervisionBatchMinutes
@@ -180,7 +197,7 @@ func (c ownConfig) over(h Hello) Hello {
 	}
 	if k := c.KB; k != nil {
 		h.KB = &assistantwire.KBSettings{Off: k.Enabled != nil && !*k.Enabled, ReadOnly: k.ReadOnly, TextDays: k.TextDays,
-			AttachmentDays: k.AttachmentDays, ExtraDirs: k.ExtraDirs, RemoteFolders: k.RemoteFolders, AttachmentDaysBySource: positiveDays(k.AttachmentDaysBySource), History: k.History,
+			AttachmentDays: k.AttachmentDays, TrashDays: k.TrashDays, SelectDays: k.SelectDays, ExtraDirs: k.ExtraDirs, RemoteFolders: k.RemoteFolders, AttachmentDaysBySource: positiveDays(k.AttachmentDaysBySource), History: k.History,
 			LarkMinutes: k.LarkMinutes, ImportProvider: k.ImportProvider, ProjectsExistingOnly: k.ProjectsExistingOnly}
 		h.Models.KBAI = k.AI
 	}
@@ -216,16 +233,12 @@ func (c ownConfig) over(h Hello) Hello {
 }
 
 // readCommandGatePolicy reads the file-only assistant.command_gate policy from manager.json.
-// A missing file or omitted section returns the zero policy (all flags false).
 func readCommandGatePolicy(file string) (proto.CommandGatePolicy, error) {
 	c, err := readOwnConfig(file)
-	if err != nil {
+	if err != nil || c.Assistant == nil || c.Assistant.CommandGate == nil {
 		return proto.CommandGatePolicy{}, err
 	}
-	if c.Assistant == nil || c.Assistant.CommandGate == nil {
-		return proto.CommandGatePolicy{}, nil
-	}
-	return *c.Assistant.CommandGate, nil
+	return c.Assistant.CommandGate.Clone(), nil
 }
 
 // positiveDays is m without its non-positive values (a source with 0 days keeps attachment_days); nil when none is

@@ -35,7 +35,7 @@ func (n *Node) liveStatus(id string, a host.Agent, now time.Time) string {
 	case agyAgent:
 		return n.agyStatus(id, a, now)
 	case cursorAgent:
-		return n.workAgentStatus(a, now)
+		return n.cursorStatus(id, a, now)
 	}
 	return a.AgentStatus
 }
@@ -293,6 +293,16 @@ func restingClaude(a host.Agent, status string) bool {
 		return false
 	}
 	return status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown
+}
+
+// restingCodexPane identifies herdr Codex panes that can show an unreported hook review or model suggestion.
+func restingCodexPane(a host.Agent, status string) bool {
+	if a.Agent != "codex" {
+		return false
+	}
+	pane := host.ParsePane(a.PaneID)
+	return pane.ID != "" && (pane.Kind == host.Herdr || pane.Kind == host.HerdrCore) &&
+		(status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown)
 }
 
 // isDriving: Persona is working the session's TUI itself (modes.go): a picker it opened is not the user's to answer.

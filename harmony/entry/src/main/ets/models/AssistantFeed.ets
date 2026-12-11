@@ -4,12 +4,16 @@ import { receiptWireState } from './AssistantReceipt';
 import { Wire, ResourceRow } from './Wire';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
+import type { ConversationTray } from './ConversationTrayWire';
+import type { TraySyncDecision, TraySyncSnapshot } from './AssistantTrays';
+import { acceptConversationTrayRecord, parseConversationTrayRecord } from './SessionArchive';
 import {
   SURFACE_STREAM_EVENT_TYPE,
   SurfaceStreamReducer,
   SurfaceStreamStore
 } from '../core/SurfaceStream';
 import type { SurfaceStreamEnvelopeResult } from '../core/SurfaceStream';
+import { SnapshotIndexCache, SnapshotStringSetCache } from '../core/ChatDiagnostics';
 import type {
   OutboundMention,
   OutboundSendersSnapshot,
@@ -63,6 +67,12 @@ export interface DecisionBlockerState {
   readonly mid: string;
   readonly sid: string;
   readonly recorded: boolean;
+  readonly choice?: string;
+  readonly round?: string;
+  readonly fixedResponse?: string;
+  readonly customReply?: boolean;
+  readonly askId?: string;
+  readonly origin?: string;
 }
 
 function makeMessageClientId(counter: number): string {
@@ -183,6 +193,13 @@ function draftPlaceholder(value: string): string {
   return match ? match[0] : '';
 }
 
+interface TodoReceipts {
+  byId: Map<string, Record<string, Object>>;
+  latestId: string;
+  latestAt: number;
+  otherAt: number;
+}
+
 interface BriefRowOwner {
   manager: string;
   target?: ResourceRow;
@@ -300,6 +317,12 @@ export class AssistantFeedModel {
   private sendersCache: OutboundSendersCache;
   private uncertainMessageClientIds: Map<string, string> = new Map();
   private messageClientIdSeq: number = 0;
+  private readonly itemsByIdCache: SnapshotIndexCache<Record<string, Object>> = new SnapshotIndexCache<Record<string, Object>>();
+  private readonly todosByIdCache: SnapshotIndexCache<Record<string, Object>> = new SnapshotIndexCache<Record<string, Object>>();
+  private readonly dirTodosByIdCache: SnapshotIndexCache<Record<string, Object>> = new SnapshotIndexCache<Record<string, Object>>();
+  private readonly viewBlocksSetCache: SnapshotStringSetCache = new SnapshotStringSetCache();
+  private readonly receiptsByTodoCache: WeakMap<readonly Record<string, Object>[], Map<string, TodoReceipts>> =
+    new WeakMap<readonly Record<string, Object>[], Map<string, TodoReceipts>>();
 
   constructor(now: () => number = (): number => Date.now()) {
     this.sendersCache = new OutboundSendersCache(now);
@@ -318,6 +341,8 @@ export class AssistantFeedModel {
   private repository: HubRepository | undefined;
   private routeAdmission: (() => boolean) | undefined;
   private routeAdmissionRevision: number = 0;
+  @Trace serverTraySnapshot: TraySyncSnapshot | undefined = undefined;
+  @Trace serverTrayRevision: number = 0;
   private refreshPromise: Promise<void> | undefined;
   private refreshRun: number = -1;
   private offEvents: (() => void) | undefined;
@@ -354,6 +379,7 @@ export class AssistantFeedModel {
     this.tailState = createInitialTailReadState(false); this.tailPendingPlanIds = []; this.tailHasPendingPlanIds = false;
     this.conversationId = ''; this.owner = ''; this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
     this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.surfaceStore.clear(); this.surfaceRevision++; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
+    this.serverTraySnapshot = undefined; this.serverTrayRevision++;
     this.summaryTrayRequestConversation = '';
     this.editing = false; this.editingPlanId = ''; this.editingPlanVersion = ''; this.editTasks = []; this.rememberPlans = [];
     this.busyKeys = []; this.uncertainKeys = []; this.pendingMessageIds = []; this.messageDrafts = {};
@@ -393,9 +419,25 @@ export class AssistantFeedModel {
     this.machineId = row.machine;
     this.conversationId = row.id;
     this.owner = owner;
+    const cachedTray = model.conversationTraySnapshot?.(row.id);
+    if (cachedTray) {
+      this.serverTraySnapshot = cachedTray;
+      this.serverTrayRevision++;
+    }
     if (!this.current(run)) { this.error = 'request_updated'; return; }
     this.offEvents = model.observeEvents((raw: string): void => this.receiveEvent(raw, run));
     if (load) await this.refresh();
+  }
+
+  /** Accepts a parsed server `tray` payload monotonically (`epoch`/`rev`, `#26059`). */
+  acceptServerTray(rawTray: Object | undefined | null): boolean {
+    const viaClient: TraySyncSnapshot | undefined = this.client?.acceptConversationTrayPayload?.(this.conversationId, rawTray);
+    const parsed: ConversationTray | undefined = viaClient ? viaClient.tray : parseConversationTrayRecord(rawTray);
+    const decision: TraySyncDecision = acceptConversationTrayRecord(this.serverTraySnapshot, parsed);
+    if (!decision.accepted || !decision.snapshot) return false;
+    this.serverTraySnapshot = decision.snapshot;
+    this.serverTrayRevision++;
+    return true;
   }
 
   close(): void {
@@ -548,8 +590,21 @@ export class AssistantFeedModel {
       this.refresh().catch(() => undefined);
       return;
     }
-    if (Wire.text(frame,'conversation')!==this.conversationId) return;
-    if (type === 'assistant_view') {
+    const eventConvId = Wire.text(frame, 'conversation') || Wire.text(frame, 'conversation_id') ||
+      (type === 'conversation_deleted' ? Wire.text(frame, 'id') : '');
+    if (eventConvId !== this.conversationId) return;
+    if (type === 'assistant_tray' || type === 'conversation_tray') {
+      const trayPayload = Wire.has(frame, 'tray') ? (frame['tray'] as Object | undefined) : (Wire.has(frame, 'entries') ? frame : undefined);
+      this.acceptServerTray(trayPayload);
+    } else if (type === 'conversation_deleted') {
+      this.serverTraySnapshot = undefined;
+      this.serverTrayRevision++;
+      this.items = [];
+      this.views = {};
+      this.plans = {};
+      this.directoryTodos = [];
+      this.error = 'conversation_deleted';
+    } else if (type === 'assistant_view') {
       const view = Wire.object(frame, 'view'), id = Wire.text(view, 'id'); if (id) this.mergeViews(Wire.payload([id], [view]));
     } else if (type === 'assistant_view_action') {
       const action = Wire.object(frame, 'action'), key = Wire.text(action, 'key'); if (key) this.mergeViewActions(Wire.payload([key], [action]));
@@ -639,7 +694,7 @@ export class AssistantFeedModel {
           client.selected.kind!=='conversation' || !briefWritable(client.selected.data())) return false;
       if (destination && (!destination.connected || !destination.owns(destinationGeneration,destinationScope) ||
           destination.profile.id!==client.profile.id || destination.profile.manager!==manager || destination.repo()!==destinationRepository)) return false;
-      const live=this.items.find((v:Record<string,Object>) => Wire.text(v,'id')===itemId);
+      const live = this.itemById(itemId);
       if (!live || Wire.text(live,'kind')!=='brief' || Wire.text(live,'conversation',this.conversationId)!==this.conversationId ||
           Wire.text(live,'manager',this.owner)!==this.owner || !briefWritable(live)) return false;
       const match=Wire.rows(Wire.object(live,'body'),section).find((v:Record<string,Object>) => Wire.text(v,'id')===id &&
@@ -648,7 +703,7 @@ export class AssistantFeedModel {
       if (!match || !briefWritable(match) || Wire.text(match,'manager',manager)!==manager) return false;
       if (section==='later') return true;
       if (this.briefOwner(section,id)?.manager!==manager) return false;
-      const fresh=this.directoryTodos.find((v:Record<string,Object>) => Wire.text(v,'id')===id);
+      const fresh = this.directoryTodoById(id);
       if (fresh && (Wire.text(fresh,'manager',this.owner)!==manager || !briefWritable(fresh))) return false;
       if (!targetTodo) return true;
       const visibleTodo=client.todos.find((r:ResourceRow) => r.id===id && (!r.group || r.group===client.profile.id) &&
@@ -894,11 +949,12 @@ export class AssistantFeedModel {
       );
     }
     if (Wire.has(result, 'task_cards') && Array.isArray(result['task_cards'])) this.mergeTaskCards(Wire.rows(result, 'task_cards'));
+    if (Wire.has(result, 'tray')) this.acceptServerTray(result['tray'] as Object | undefined);
     this.mergeViews(Wire.object(result, 'views'));
     this.mergeViewActions(Wire.object(result, 'view_actions'));
     this.mergeViewBlocks(Wire.strings(result, 'view_blocks'));
     this.pendingMessageIds = this.pendingMessageIds.filter((id: string) => {
-      const item = this.items.find((row: Record<string, Object>) => Wire.text(row, 'id') === id);
+      const item = this.itemById(id);
       const body = Wire.object(item || {}, 'body');
       return !(Wire.text(body, 'sent_at') || Wire.text(body, 'filed_at') || Wire.text(body, 'dismissed_at'));
     });
@@ -1627,14 +1683,13 @@ export class AssistantFeedModel {
 
   private receiptForRecovery(receiptId: string, todoId: string): Record<string, Object> {
     if (!receiptId || !todoId) return {};
-    const item = this.items.find((candidate: Record<string, Object>) => Wire.text(candidate, 'id') === receiptId &&
-      Wire.text(candidate, 'kind') === 'receipt' && Wire.text(candidate, 'ref') === todoId &&
-      Wire.text(candidate, 'conversation', this.conversationId) === this.conversationId &&
-      Wire.text(candidate, 'manager', this.owner) === this.owner);
-    if (!item) return {};
+    const receipts = this.receiptsForTodo(todoId);
+    const item = receipts?.byId.get(receiptId);
+    if (!receipts || !item) return {};
     if (!this.receiptRecoveryResolution(item)) {
       const at = timestamp(Wire.text(item, 'at'));
-      if (this.items.some((other: Record<string, Object>) => Wire.text(other, 'id') !== receiptId && Wire.text(other, 'kind') === 'receipt' && Wire.text(other, 'ref') === todoId && timestamp(Wire.text(other, 'at')) >= at)) return {};
+      const latestOther = receipts.latestId === receiptId ? receipts.otherAt : receipts.latestAt;
+      if (latestOther >= at) return {};
       if (Wire.rows(this.todo(todoId), 'agents').some((agent: Record<string, Object>) => !Wire.text(agent, 'released_at') && !Wire.text(agent, 'dismissed_at') && timestamp(Wire.text(agent, 'linked_at')) > at)) return {};
     }
     return item;
@@ -2093,21 +2148,62 @@ export class AssistantFeedModel {
     finally { if (this.generation === run) this.markBusy('message:' + id, false); }
   }
 
-  todo(todoId: string): Record<string, Object> { return this.todos.find((value: Record<string, Object>) => Wire.text(value, 'id') === todoId) || {}; }
+  private itemById(id: string): Record<string, Object> | undefined {
+    return this.itemsByIdCache.get(this.items, id, (row: Record<string, Object>): string => Wire.text(row, 'id'));
+  }
+
+  private directoryTodoById(id: string): Record<string, Object> | undefined {
+    return this.dirTodosByIdCache.get(this.directoryTodos, id, (row: Record<string, Object>): string => Wire.text(row, 'id'));
+  }
+
+  private receiptsForTodo(todoId: string): TodoReceipts | undefined {
+    let byTodo = this.receiptsByTodoCache.get(this.items);
+    if (!byTodo) {
+      byTodo = new Map<string, TodoReceipts>();
+      for (const item of this.items) {
+        if (Wire.text(item, 'kind') !== 'receipt') continue;
+        const ref = Wire.text(item, 'ref'), id = Wire.text(item, 'id');
+        if (!ref) continue;
+        const at = timestamp(Wire.text(item, 'at'));
+        let group = byTodo.get(ref);
+        if (!group) {
+          group = { byId: new Map<string, Record<string, Object>>(), latestId: id, latestAt: at, otherAt: -Infinity };
+          byTodo.set(ref, group);
+        } else if (group.latestId === id) {
+          group.latestAt = Math.max(group.latestAt, at);
+        } else if (at > group.latestAt) {
+          group.otherAt = group.latestAt;
+          group.latestId = id;
+          group.latestAt = at;
+        } else {
+          group.otherAt = Math.max(group.otherAt, at);
+        }
+        // The clicked row is the first matching receipt in scope. Recency compares distinct receipt IDs.
+        if (!group.byId.has(id) && Wire.text(item, 'conversation', this.conversationId) === this.conversationId &&
+          Wire.text(item, 'manager', this.owner) === this.owner) group.byId.set(id, item);
+      }
+      this.receiptsByTodoCache.set(this.items, byTodo);
+    }
+    return byTodo.get(todoId);
+  }
+
+  todo(todoId: string): Record<string, Object> {
+    return this.todosByIdCache.get(this.todos, todoId, (value: Record<string, Object>): string => Wire.text(value, 'id')) || {};
+  }
   taskCardsForConversation(): Record<string, Object>[] {
     const rows: Record<string, Object>[] = [];
-    const seen: string[] = [];
+    const seen = new Set<string>();
     this.taskCards.forEach((card: Record<string, Object>) => {
       const id = Wire.text(card, 'todo_id');
-      if (id && Object.keys(this.todo(id)).length && !seen.includes(id)) { rows.push(card); seen.push(id); }
+      if (id && !seen.has(id) && Object.keys(this.todo(id)).length) { rows.push(card); seen.add(id); }
     });
     // Legacy servers may omit task_cards; feed refs and started plan todo ids still identify real tasks.
     this.items.forEach((item: Record<string, Object>) => {
       const kind = Wire.text(item, 'kind');
-      if (['task', 'receipt', 'report', 'review'].includes(kind)) {
+      if (kind === 'task' || kind === 'receipt' || kind === 'report' || kind === 'review') {
         const id = Wire.text(item, 'ref');
-        if (id && Object.keys(this.todo(id)).length && !seen.includes(id)) {
-          rows.push(Wire.payload(['id', 'todo_id', 'state'], ['todo:' + id, id, 'unknown'])); seen.push(id);
+        if (id && !seen.has(id) && Object.keys(this.todo(id)).length) {
+          rows.push(Wire.payload(['id', 'todo_id', 'state'], ['todo:' + id, id, 'unknown'])); seen.add(id);
         }
       }
     });
@@ -2115,19 +2211,19 @@ export class AssistantFeedModel {
       const plan = Wire.record(this.plans[planId]);
       Wire.rows(plan, 'tasks').forEach((task: Record<string, Object>, index: number) => {
         const id = Wire.text(task, 'todo_id');
-        if (id && Object.keys(this.todo(id)).length && !seen.includes(id)) {
+        if (id && !seen.has(id) && Object.keys(this.todo(id)).length) {
           rows.push(Wire.payload(['id', 'plan_id', 'index', 'todo_id', 'at', 'updated_at', 'state'],
             ['plan:' + planId + ':' + String(index), planId, index, id, Wire.text(plan, 'created_at'), Wire.text(plan, 'updated_at'), 'unknown']));
-          seen.push(id);
+          seen.add(id);
         }
       });
     });
     // A task remains in its supervising conversation after its original feed entry is paged out.
     this.todos.forEach((todo:Record<string,Object>) => {
       const id=Wire.text(todo,'id');
-      if (id && !seen.includes(id) && Wire.text(todo,'origin')===this.conversationId && Wire.text(todo,'manager',this.owner)===this.owner) {
+      if (id && !seen.has(id) && Wire.text(todo,'origin')===this.conversationId && Wire.text(todo,'manager',this.owner)===this.owner) {
         rows.push(Wire.payload(['id','todo_id','state','at'],['todo:'+id,id,'unknown',Wire.text(todo,'created_at')]));
-        seen.push(id);
+        seen.add(id);
       }
     });
     return rows.sort((left: Record<string, Object>, right: Record<string, Object>) => timestamp(Wire.text(left, 'at')) - timestamp(Wire.text(right, 'at')));
@@ -2138,8 +2234,9 @@ export class AssistantFeedModel {
     let pickedVersion = -1;
     let pickedCreated = -1;
     let pickedId = '';
+    const blocked = this.viewBlocksSetCache.forArray(this.viewBlocks);
     for (const key of Object.keys(this.views)) {
-      if (this.viewBlocks.includes(key)) continue;
+      if (blocked.has(key)) continue;
       const rec = Wire.record(this.views[key]);
       if (Wire.text(rec, 'pin') !== 'top') continue;
       const conv = Wire.text(rec, 'conversation');
@@ -2197,6 +2294,74 @@ export class AssistantFeedModel {
     const supervisorMatches = supervisor === this.conversationId;
     if (!originMatches && !supervisedMatch && !supervisorMatches) return undefined;
     const row = ResourceRow.from(todo, 'todo'); row.manager = this.owner; return row;
+  }
+
+  /**
+   * Opens a covering/superseding task referenced by `covered_by` or `view.line.args.todo_id` (`#25898`).
+   * Looks up loaded todos first and falls back to explicit title metadata only when `id` is verified non-empty.
+   */
+  openCoveringTodo(id: string, fallbackTitle: string = ''): ResourceRow | undefined {
+    const cleanId = (id || '').trim();
+    if (!cleanId || !this.current(this.generation)) return undefined;
+    const direct = this.openTodo(cleanId);
+    if (direct) return direct;
+    const owned = this.todo(cleanId);
+    const found = Object.keys(owned).length
+      ? owned
+      : (this.directoryTodos.find((value: Record<string, Object>) => Wire.text(value, 'id') === cleanId) || {});
+    if (Object.keys(found).length > 0 && Wire.text(found, 'manager', this.owner) === this.owner) {
+      const row = ResourceRow.from(found, 'todo');
+      row.manager = this.owner;
+      return row;
+    }
+    if (!fallbackTitle.trim()) return undefined;
+    const row = new ResourceRow(cleanId, fallbackTitle.trim(), 'todo');
+    row.manager = this.owner;
+    return row;
+  }
+
+  /** Authenticated fetch for sanitized visual-evidence todo images (`#24067`). */
+  async fetchDecisionVisualImageBytes(todoId: string, imageUrl: string): Promise<ArrayBuffer | undefined> {
+    const run = this.generation;
+    const cleanId = (todoId || '').trim();
+    const path = (imageUrl || '').trim();
+    const expectedPrefix = cleanId ? '/api/v1/todos/' + segment(cleanId) + '/images/decision-' : '';
+    if (!expectedPrefix || !path.startsWith(expectedPrefix)) return undefined;
+    const suffix = path.slice(expectedPrefix.length);
+    if (!/^[-0-9T:.Z]+$/.test(suffix)) return undefined;
+    if (!this.current(run) || !this.repository) return undefined;
+    const repository = this.repository;
+    const routeSnapshot = this.routeSnapshot();
+    const route = this.ownerPath(path);
+    try {
+      const response = await repository.transport.requestBytes(route);
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return undefined;
+      }
+      return response.data;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  /** Authenticated eager download for inline decision-prose image refs (`#22425`). */
+  async fetchDecisionMachineImageBytes(machineId: string, filePath: string, cwd: string = '~'): Promise<ArrayBuffer | undefined> {
+    const run = this.generation;
+    const mid = (machineId || '').trim();
+    const cleanPath = (filePath || '').trim();
+    if (!mid || !cleanPath || !this.current(run) || !this.repository) return undefined;
+    const repository = this.repository;
+    const routeSnapshot = this.routeSnapshot();
+    const route = '/api/v1/machines/' + segment(mid) + '/file/download?path=' + segment(cleanPath) + '&cwd=' + segment(cwd || '~');
+    try {
+      const response = await repository.transport.requestBytes(route);
+      if (!this.current(run) || this.repository !== repository || !this.routeIsCurrent(routeSnapshot)) {
+        return undefined;
+      }
+      return response.data;
+    } catch (_) {
+      return undefined;
+    }
   }
 
   openAgent(todoId: string, agent: Record<string, Object>): ResourceRow | undefined {
@@ -2379,7 +2544,8 @@ export class AssistantFeedModel {
     todoId: string,
     askedAt: string,
     option: string = '',
-    fixedResponse: string = ''
+    fixedResponse: string = '',
+    choiceLabel: string = ''
   ): Promise<boolean> {
     const run = this.generation;
     const id = (todoId || '').trim();
@@ -2425,12 +2591,16 @@ export class AssistantFeedModel {
       const recorded = Wire.bool(errInfo, 'recorded');
       const delivered = Wire.text(errInfo, 'delivered');
       if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
+        const keptChoice = (choiceLabel || '').trim() || (option || '').trim() || (fixedResponse || '').trim();
         this.decisionOutcomes = this.replaceStringMap(this.decisionOutcomes, key, '');
         this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, {
           dialog: Wire.text(errInfo, 'dialog'),
           mid: Wire.text(errInfo, 'machine_id'),
           sid: Wire.text(errInfo, 'session_id'),
-          recorded: true
+          recorded: true,
+          choice: keptChoice,
+          round,
+          fixedResponse: (fixedResponse || '').trim() || undefined
         });
         return false;
       }
@@ -2499,6 +2669,7 @@ export class AssistantFeedModel {
           : 'done';
       this.replyStates = this.replaceStringMap(this.replyStates, key, nextState);
       this.replyDrafts = this.replaceStringMap(this.replyDrafts, key, '');
+      this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, undefined);
       await this.refreshTodos(run);
       return true;
     } catch (error) {
@@ -2511,6 +2682,17 @@ export class AssistantFeedModel {
       if (recorded && (delivered === 'none' || !delivered) && (status === 423 || (status === 409 && code !== 'answer_recorded'))) {
         this.replyStates = this.replaceStringMap(this.replyStates, key, 'failed');
         this.replyErrors = this.replaceStringMap(this.replyErrors, key, 'card_action_recorded_refused');
+        this.decisionBlockers = this.replaceBlockerMap(this.decisionBlockers, key, {
+          dialog: Wire.text(errInfo, 'dialog'),
+          mid: Wire.text(errInfo, 'machine_id'),
+          sid: Wire.text(errInfo, 'session_id'),
+          recorded: true,
+          choice: trimmedText,
+          round,
+          customReply: true,
+          askId: effectiveAsk,
+          origin
+        });
         return false;
       }
       if (code === 'ask_stale') {

@@ -22,7 +22,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +30,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/publicpage"
 	"github.com/nwverse/persona/server/internal/shareproof"
 )
 
@@ -54,14 +55,15 @@ const (
 	reviewDigestQuietWindow = 15 * time.Second
 	reviewDigestSafetyTick  = 2 * time.Minute
 	reviewDigestBatchLimit  = 32
-	reviewCSP               = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'"
 )
 
+var reviewCSP = "default-src 'none'; script-src 'self'; style-src 'self' " + publicpage.UnavailableStyleHash() + "; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'"
+
 var (
-	reviewTokenPattern      = regexp.MustCompile(`^[A-Za-z0-9_-]{22,128}$`)
-	reviewAssetIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
-	reviewSectionKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-	reviewInviteIDPattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	reviewTokenPattern      = lazyre.New(`^[A-Za-z0-9_-]{22,128}$`)
+	reviewAssetIDPattern    = lazyre.New(`^[A-Za-z0-9_-]{8,64}$`)
+	reviewSectionKeyPattern = lazyre.New(`^[A-Za-z0-9._:-]{1,128}$`)
+	reviewInviteIDPattern   = lazyre.New(`^[A-Za-z0-9_-]{1,64}$`)
 )
 
 type reviewShareStore interface {
@@ -355,6 +357,20 @@ func (h *Hub) reviewPageRoutes(mux *http.ServeMux) {
 	})
 }
 
+func (h *Hub) reviewNotFoundPage(w http.ResponseWriter, r *http.Request) {
+	if publicpage.WantsJSON(r, false) {
+		reviewNotFound(w)
+		return
+	}
+	if so, dedicated := h.sharingDispatchTarget(); dedicated && so != "" {
+		if matchesShareOriginHost(r, so) {
+			publicpage.WriteUnavailableHTML(w, r, http.StatusNotFound)
+			return
+		}
+	}
+	publicpage.WriteAppOriginUnavailableHTML(w, r, http.StatusNotFound)
+}
+
 func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
 	reviewHeaders(w)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -368,7 +384,7 @@ func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
 		name = strings.TrimPrefix(r.URL.Path, "/")
 	}
 	if name == "" || strings.Contains(name, "..") {
-		reviewNotFound(w)
+		h.reviewNotFoundPage(w, r)
 		return
 	}
 	var site fs.FS
@@ -387,23 +403,23 @@ func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if site == nil {
-		reviewNotFound(w)
+		h.reviewNotFoundPage(w, r)
 		return
 	}
 	f, err := site.Open(name)
 	if err != nil {
-		reviewNotFound(w)
+		h.reviewNotFoundPage(w, r)
 		return
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || st.Size() > 2<<20 {
-		reviewNotFound(w)
+		h.reviewNotFoundPage(w, r)
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(f, (2<<20)+1))
 	if err != nil || len(b) > 2<<20 {
-		reviewNotFound(w)
+		h.reviewNotFoundPage(w, r)
 		return
 	}
 	if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
@@ -2232,8 +2248,13 @@ var allowedSVGElements = map[string]bool{
 	"desc": true, "symbol": true, "use": true,
 }
 
+const (
+	svgXMLNamespace   = "http://www.w3.org/2000/svg"
+	xlinkXMLNamespace = "http://www.w3.org/1999/xlink"
+)
+
 var allowedSVGAttrs = map[string]bool{
-	"xmlns": true, "xmlns:xlink": true, "viewbox": true, "width": true, "height": true,
+	"viewbox": true, "width": true, "height": true,
 	"x": true, "y": true, "x1": true, "y1": true, "x2": true, "y2": true,
 	"cx": true, "cy": true, "r": true, "rx": true, "ry": true,
 	"d": true, "points": true, "transform": true, "fill": true, "fill-opacity": true,
@@ -2249,8 +2270,66 @@ var allowedSVGAttrs = map[string]bool{
 	"href": true, "xlink:href": true, "role": true, "aria-label": true,
 }
 
+var cssPresentationSVGAttrs = map[string]bool{
+	"fill": true, "stroke": true, "stop-color": true, "clip-path": true,
+	"mask": true, "marker-start": true, "marker-mid": true, "marker-end": true,
+	"transform": true, "gradienttransform": true, "font-family": true,
+}
+
+func isSafeSVGFragmentRef(val string) bool {
+	if len(val) < 2 || val[0] != '#' {
+		return false
+	}
+	for _, r := range val[1:] {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+		switch r {
+		case '#', '/', '\\', ':', '?', '&', '"', '\'', '(', ')', '<', '>', ';':
+			return false
+		}
+	}
+	return true
+}
+
+func allSVGURLsAreLocalFragments(val string) bool {
+	lower := strings.ToLower(val)
+	pos := 0
+	for {
+		rel := strings.Index(lower[pos:], "url(")
+		if rel < 0 {
+			return true
+		}
+		start := pos + rel + len("url(")
+		endRel := strings.IndexByte(lower[start:], ')')
+		if endRel < 0 {
+			return false
+		}
+		inner := strings.TrimSpace(lower[start : start+endRel])
+		if len(inner) >= 2 && ((inner[0] == '"' && inner[len(inner)-1] == '"') || (inner[0] == '\'' && inner[len(inner)-1] == '\'')) {
+			inner = strings.TrimSpace(inner[1 : len(inner)-1])
+		}
+		if !isSafeSVGFragmentRef(inner) {
+			return false
+		}
+		pos = start + endRel + 1
+	}
+}
+
+func stripASCIIControlsAndSpace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // sanitizeSVGBytes parses an SVG XML stream and strips active/scriptable elements
-// (<script>, <foreignObject>, etc.), event handlers (on*), external URLs, and unsafe attributes.
+// (<script>, <foreignObject>, etc.), foreign namespaces, event handlers (on*), external URLs, and unsafe attributes.
 func sanitizeSVGBytes(raw []byte) ([]byte, error) {
 	if !utf8.Valid(raw) {
 		return nil, errors.New("SVG must be valid UTF-8")
@@ -2259,6 +2338,9 @@ func sanitizeSVGBytes(raw []byte) ([]byte, error) {
 	var out bytes.Buffer
 	enc := xml.NewEncoder(&out)
 	hasRootSVG := false
+	rootClosed := false
+	rootHasXLinkNS := false
+	depth := 0
 	skipDepth := 0
 	for {
 		tok, err := dec.Token()
@@ -2270,59 +2352,103 @@ func sanitizeSVGBytes(raw []byte) ([]byte, error) {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			name := strings.ToLower(t.Name.Local)
-			if skipDepth > 0 || !allowedSVGElements[name] {
-				skipDepth++
-				continue
+			if rootClosed {
+				return nil, errors.New("SVG must have a single root element")
 			}
+			allowedNS := t.Name.Space == "" || t.Name.Space == svgXMLNamespace
+			name := strings.ToLower(t.Name.Local)
 			if !hasRootSVG {
-				if name != "svg" {
+				if skipDepth > 0 || name != "svg" || !allowedNS {
 					return nil, errors.New("SVG root element must be <svg>")
 				}
 				hasRootSVG = true
+			} else if skipDepth > 0 || !allowedNS || !allowedSVGElements[name] {
+				skipDepth++
+				continue
 			}
-			cleanAttrs := make([]xml.Attr, 0, len(t.Attr))
-			for _, a := range t.Attr {
-				attrName := strings.ToLower(a.Name.Local)
-				if a.Name.Space != "" && strings.ToLower(a.Name.Space) == "xlink" {
-					attrName = "xlink:" + attrName
+			cleanAttrs := make([]xml.Attr, 0, len(t.Attr)+2)
+			seenAttrs := make(map[string]bool, len(t.Attr)+2)
+			if depth == 0 {
+				cleanAttrs = append(cleanAttrs, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: svgXMLNamespace})
+				seenAttrs["xmlns"] = true
+				for _, a := range t.Attr {
+					if strings.EqualFold(a.Name.Space, "xmlns") && strings.EqualFold(a.Name.Local, "xlink") && a.Value == xlinkXMLNamespace {
+						cleanAttrs = append(cleanAttrs, xml.Attr{Name: xml.Name{Local: "xmlns:xlink"}, Value: xlinkXMLNamespace})
+						seenAttrs["xmlns:xlink"] = true
+						rootHasXLinkNS = true
+						break
+					}
 				}
-				if strings.HasPrefix(attrName, "on") || !allowedSVGAttrs[attrName] {
+			}
+			for _, a := range t.Attr {
+				if (a.Name.Space == "" && strings.EqualFold(a.Name.Local, "xmlns")) || strings.EqualFold(a.Name.Space, "xmlns") {
+					continue
+				}
+				attrLocal := strings.ToLower(a.Name.Local)
+				attrName := attrLocal
+				emitLocal := a.Name.Local
+				isXLink := false
+				if a.Name.Space != "" {
+					if a.Name.Space == xlinkXMLNamespace || strings.EqualFold(a.Name.Space, "xlink") {
+						attrName = "xlink:" + attrLocal
+						emitLocal = "xlink:" + a.Name.Local
+						isXLink = true
+					} else {
+						continue
+					}
+				}
+				if strings.HasPrefix(attrName, "on") || !allowedSVGAttrs[attrName] || seenAttrs[attrName] {
 					continue
 				}
 				val := strings.TrimSpace(a.Value)
-				lowerVal := strings.ToLower(val)
 				if attrName == "href" || attrName == "xlink:href" {
 					// Only internal fragment references (#id) are permitted in frozen SVGs.
-					if !strings.HasPrefix(val, "#") {
+					if !isSafeSVGFragmentRef(val) {
 						continue
 					}
 				}
-				if strings.Contains(lowerVal, "javascript:") || strings.Contains(lowerVal, "vbscript:") || strings.Contains(lowerVal, "data:") {
+				compactLower := strings.ToLower(stripASCIIControlsAndSpace(val))
+				if strings.Contains(compactLower, "javascript:") || strings.Contains(compactLower, "vbscript:") || strings.Contains(compactLower, "data:") {
 					continue
 				}
-				if strings.Contains(lowerVal, "url(") {
-					// Only allow local fragment url(#id)
-					if !strings.Contains(lowerVal, "url(#") {
-						continue
-					}
+				if cssPresentationSVGAttrs[attrName] && strings.ContainsRune(val, '\\') {
+					continue
 				}
-				cleanAttrs = append(cleanAttrs, xml.Attr{Name: a.Name, Value: a.Value})
+				if strings.Contains(strings.ToLower(val), "url(") && !allSVGURLsAreLocalFragments(val) {
+					continue
+				}
+				if isXLink && !rootHasXLinkNS && !seenAttrs["xmlns:xlink"] {
+					cleanAttrs = append(cleanAttrs, xml.Attr{Name: xml.Name{Local: "xmlns:xlink"}, Value: xlinkXMLNamespace})
+					seenAttrs["xmlns:xlink"] = true
+				}
+				seenAttrs[attrName] = true
+				cleanAttrs = append(cleanAttrs, xml.Attr{Name: xml.Name{Local: emitLocal}, Value: a.Value})
 			}
-			t.Attr = cleanAttrs
-			if err := enc.EncodeToken(t); err != nil {
+			outStart := xml.StartElement{Name: xml.Name{Local: t.Name.Local}, Attr: cleanAttrs}
+			if err := enc.EncodeToken(outStart); err != nil {
 				return nil, err
 			}
+			depth++
 		case xml.EndElement:
 			if skipDepth > 0 {
 				skipDepth--
 				continue
 			}
-			if err := enc.EncodeToken(t); err != nil {
+			if err := enc.EncodeToken(xml.EndElement{Name: xml.Name{Local: t.Name.Local}}); err != nil {
 				return nil, err
+			}
+			depth--
+			if depth == 0 && hasRootSVG {
+				rootClosed = true
 			}
 		case xml.CharData:
 			if skipDepth > 0 {
+				continue
+			}
+			if !hasRootSVG || rootClosed {
+				if len(bytes.TrimSpace(t)) > 0 {
+					return nil, errors.New("invalid SVG XML")
+				}
 				continue
 			}
 			if err := enc.EncodeToken(t); err != nil {
