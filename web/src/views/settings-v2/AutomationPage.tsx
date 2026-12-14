@@ -27,15 +27,8 @@ import { Group, Row, settingsFieldClass, SettingsHint, settingsInputClass, Switc
 import { TaskAttentionSettingsCard } from "../settings/TaskAttentionSettingsCard";
 import { TaskTrust } from "../settings/TaskTrust";
 import { TriageSettings } from "../settings/TriageSettings";
-import {
-  fetchModelLedBundlePreview,
-  hasPendingBundleItems,
-  type ModelLedBundleApplyResult,
-  type ModelLedBundlePreview,
-} from "../../lib/model-led-bundle";
-import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib/task-trust";
-import { ModelLedBundleEntryRow } from "../settings/ModelLedBundleEntry";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "../settings/OrchestrationPolicyControl";
+import { hasPromptSlim, PromptSlimRows, type PromptSlimInfo } from "../settings/PromptSlimSwitches";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "../settings/WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "../settings/ParkWatchAutoApprove";
 import {
@@ -45,14 +38,11 @@ import {
   type SupervisionDigestState,
 } from "../settings/SupervisionDigestRows";
 
-const ModelLedBundleDialog = lazyPage(() => import("../settings/ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
-
 const InboxTwinSettings = lazyPage(() => import("../settings/InboxTwinSettings").then((m) => m.InboxTwinSettings));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs, SupervisionDigestState {
+interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, TodosV2AttentionPrefs, SupervisionDigestState, PromptSlimInfo {
   manager?: string;
-  todos_v2?: boolean;
   main_tasks_quiet?: boolean;
   main_background_folded?: boolean;
   interject_background?: boolean;
@@ -88,8 +78,13 @@ interface AutomationProfile extends AgentAutoNamingState, AutoCompactProfile, To
   stale_todo_owner_after_minutes?: number;
   delivery_gate?: string;
   orchestration_policy?: string;
+  /** "model_led_retired" when the hub moved the retired model_led tier to guided. */
+  orchestration_policy_notice?: string;
   task_lessons?: boolean;
   wait_until?: boolean;
+  accept_goal_landing_check?: boolean;
+  accept_unlanded_followup_required?: boolean;
+  handoff_requires_structure?: boolean;
   autopull_idle_directions?: boolean;
   supervision_batch_minutes?: number;
   claude_interactive?: boolean;
@@ -334,9 +329,6 @@ function AutomationPageInner({
     }
   };
 
-  const [bundlePreview, setBundlePreview] = useState<ModelLedBundlePreview | null>(null);
-  const [bundleOpen, setBundleOpen] = useState(false);
-  const [bundleLoading, setBundleLoading] = useState(false);
   const [autonomousConfirmOpen, setAutonomousConfirmOpen] = useState(false);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -349,23 +341,6 @@ function AutomationPageInner({
     if (policy === "autonomous") {
       setAutonomousConfirmOpen(true);
       return;
-    }
-    if (policy === "model_led" && info?.orchestration_policy !== "model_led" && info?.orchestration_policy !== "autonomous") {
-      setBusyField("orchestration_policy");
-      try {
-        const preview = await fetchModelLedBundlePreview(manager);
-        if (!mountedRef.current) return;
-        if (preview && preview.manager === manager && hasPendingBundleItems(preview)) {
-          setBundlePreview(preview);
-          setBundleOpen(true);
-          return;
-        }
-      } catch (e) {
-        if (mountedRef.current) toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-        return;
-      } finally {
-        if (mountedRef.current) setBusyField(null);
-      }
     }
     await patchConfirmed(
       "orchestration_policy",
@@ -384,42 +359,6 @@ function AutomationPageInner({
       "settings-assistantsettings.orchestration_policy_unconfirmed",
     );
     if (mountedRef.current) setAutonomousConfirmOpen(false);
-  };
-
-  const openModelLedBundle = async () => {
-    if (bundleLoading || busyField || readOnly) return;
-    setBundleLoading(true);
-    try {
-      const preview = await fetchModelLedBundlePreview(manager);
-      if (!mountedRef.current) return;
-      if (!preview || preview.manager !== manager || !hasPendingBundleItems(preview)) {
-        toast(t("settings-assistantsettings.model_led_bundle_all_met_toast"), "info");
-        return;
-      }
-      setBundlePreview(preview);
-      setBundleOpen(true);
-    } catch (e) {
-      if (mountedRef.current) toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-    } finally {
-      if (mountedRef.current) setBundleLoading(false);
-    }
-  };
-
-  const applyBundleResult = (result: ModelLedBundleApplyResult) => {
-    setInfo((cur) => (cur ? {
-      ...cur,
-      orchestration_policy: result.orchestration_policy,
-      agent_card_supervision: result.agent_card_supervision,
-      agent_cards_to_owner: result.agent_card_supervision === "off",
-      task_lessons: result.task_lessons,
-      auto_supervision_mode: result.auto_supervision_mode,
-      auto_supervision_messages: result.auto_supervision_mode !== "off",
-      autopull_idle_directions: result.autopull_idle_directions,
-      supervision_batch_minutes: result.supervision_batch_minutes,
-    } : cur));
-    if (result.added_trust_keys && result.added_trust_keys.length > 0) {
-      emitTaskTrust(taskTrustLedger(captureTaskTrustScope(manager)), true);
-    }
   };
 
   const onCount = tasks?.filter((tk) => tk.enabled).length ?? 0;
@@ -464,6 +403,7 @@ function AutomationPageInner({
       || typeof info.stale_todo_enabled === "boolean"
       || typeof info.delivery_gate === "string"
       || typeof info.orchestration_policy === "string"
+      || hasPromptSlim(info)
       || typeof info.claude_interactive === "boolean"
       || cacheKeepaliveCustomized
       || workGuideCustomized
@@ -1152,20 +1092,69 @@ function AutomationPageInner({
               </select>
             </Row>
           )}
+          {typeof info.accept_goal_landing_check === "boolean" && (
+            <Row
+              anchor="accept-goal-landing-check"
+              label={t("settings-assistantsettings.accept_goal_landing_check")}
+              hint={t("settings-assistantsettings.accept_goal_landing_check_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.accept_goal_landing_check}
+                disabled={readOnly || busyField === "accept_goal_landing_check"}
+                onChange={(on) => void patchOptimistic("accept_goal_landing_check", { accept_goal_landing_check: on }, { confirmKey: "accept_goal_landing_check" })}
+                label={t("settings-assistantsettings.accept_goal_landing_check")}
+              />
+            </Row>
+          )}
+          {typeof info.accept_unlanded_followup_required === "boolean" && (
+            <Row
+              anchor="accept-unlanded-followup"
+              label={t("settings-assistantsettings.accept_unlanded_followup_required")}
+              hint={t("settings-assistantsettings.accept_unlanded_followup_required_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.accept_unlanded_followup_required}
+                disabled={readOnly || busyField === "accept_unlanded_followup_required"}
+                onChange={(on) => void patchOptimistic("accept_unlanded_followup_required", { accept_unlanded_followup_required: on }, { confirmKey: "accept_unlanded_followup_required" })}
+                label={t("settings-assistantsettings.accept_unlanded_followup_required")}
+              />
+            </Row>
+          )}
+          {typeof info.handoff_requires_structure === "boolean" && (
+            <Row
+              anchor="handoff-requires-structure"
+              label={t("settings-assistantsettings.handoff_requires_structure")}
+              hint={t("settings-assistantsettings.handoff_requires_structure_hint")}
+              wrapHint
+            >
+              <Switch
+                on={info.handoff_requires_structure}
+                disabled={readOnly || busyField === "handoff_requires_structure"}
+                onChange={(on) => void patchOptimistic("handoff_requires_structure", { handoff_requires_structure: on }, { confirmKey: "handoff_requires_structure" })}
+                label={t("settings-assistantsettings.handoff_requires_structure")}
+              />
+            </Row>
+          )}
           {typeof info.orchestration_policy === "string" && (
             <OrchestrationPolicyRow
               value={info.orchestration_policy}
+              notice={info.orchestration_policy_notice}
               disabled={readOnly || busyField === "orchestration_policy"}
               onSelect={(pol) => {
                 void chooseOrchestrationPolicy(pol);
               }}
             />
           )}
-          <ModelLedBundleEntryRow
+          <PromptSlimRows
             info={info}
-            busy={bundleLoading}
-            disabled={readOnly || busyField !== null}
-            onOpen={() => void openModelLedBundle()}
+            disabled={readOnly}
+            busyField={busyField}
+            onChange={(field, on) => void patchOptimistic(field, { [field]: on }, {
+              confirmKey: field,
+              unconfirmedKey: "settings-assistantsettings.prompt_slim_unconfirmed",
+            })}
           />
           {typeof info.claude_interactive === "boolean" && (
             <Row
@@ -1262,17 +1251,6 @@ function AutomationPageInner({
         onCancel={() => setAutonomousConfirmOpen(false)}
         onConfirm={() => void confirmAutonomousPolicy()}
       />
-      {bundleOpen && bundlePreview && (
-        <Suspense fallback={null}>
-          <ModelLedBundleDialog
-            open={bundleOpen}
-            manager={manager}
-            preview={bundlePreview}
-            onClose={() => setBundleOpen(false)}
-            onApplied={applyBundleResult}
-          />
-        </Suspense>
-      )}
     </>
   );
 }

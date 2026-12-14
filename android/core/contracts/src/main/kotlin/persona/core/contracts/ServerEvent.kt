@@ -4,8 +4,9 @@ package persona.core.contracts
 
 import persona.core.contracts.generated.UIPlacementOwnerRef
 
+import persona.core.contracts.api.NavigationRecord
+import persona.core.contracts.api.NavigationWire
 import persona.core.contracts.api.SidebarPrefs
-import persona.core.contracts.api.decodeSidebarPrefsOrNull
 import persona.core.contracts.stream.NativeStreamSchema
 import persona.core.contracts.generated.CountsView
 import persona.core.contracts.generated.ExtensionNotification
@@ -67,6 +68,7 @@ data class Hello(
     val channel: String? = null,
     val build: Long? = null,
     val protocol: Int? = null,
+    @SerialName("min_client_protocol") val minClientProtocol: Int? = null,
     @SerialName("min_app_build") val minAppBuild: Int? = null,
     /** Dedicated hub-owned receipt protocol version; an extension's feature string cannot establish trust. */
     @SerialName("message_send_state") val messageSendState: Int? = null,
@@ -279,6 +281,9 @@ data class ExtensionUiEvent(
     val manager: String? = null,
 ) : ServerEvent
 
+@Serializable
+data class WebBundleGrantRevoked(val manager: String, @SerialName("grant_id") val grantId: String) : ServerEvent
+
 /**
  * A source subscription was saved, ran or was deleted (#2041, docs/extensions/subscriptions.md "API"): the subscription pages on
  * screen are drawn again.
@@ -297,6 +302,19 @@ data class HubUpdateEvent(val update: persona.core.contracts.api.HubUpdateStatus
 @KeepGeneratedSerializer
 @Serializable(with = KnowledgeSelectionEventSerializer::class)
 data class KnowledgeSelectionEvent(val manager: String? = null) : ServerEvent
+
+/**
+ * Content-free invalidation for one recording's live meeting state (`meeting_live`,
+ * `docs/assistant/meeting-minutes.md` "The meeting_live event"): names which parts changed
+ * and each part's revision when known. An absent [manager] names the hub's default assistant.
+ */
+@Serializable
+data class MeetingLiveEvent(
+    @SerialName("recording_id") val recordingId: String = "",
+    val changed: List<String> = emptyList(),
+    val revs: Map<String, Long> = emptyMap(),
+    val manager: String? = null,
+) : ServerEvent
 
 /** One assistant's saved prompts changed. An absent manager names the hub's default assistant. */
 @Serializable
@@ -343,19 +361,28 @@ data object AssistantPagesEvent : ServerEvent
 @Serializable
 data class AssistantSettingsChangedEvent(val manager: String? = null) : ServerEvent
 
+/**
+ * Broadcast when an external watch rule is created, paused, resumed, deleted, or matched (`assistant_watches`, #21594).
+ * An absent or blank [manager] refers to the default assistant.
+ */
+@Serializable
+data class AssistantWatchesEvent(val manager: String? = null) : ServerEvent
+
 @Serializable
 data class ModelProfileChangedEvent(val manager: String? = null) : ServerEvent
 
 /**
  * The hub's navigation record changed (`PUT /api/v1/navigation`, docs/protocol/protocol.md "Navigation"):
- * carries whichever of `start`, `pages`, and `overview` changed so every device updates at once.
+ * carries the changed fields so every device updates at once.
  */
-@Serializable
-data class NavigationEvent(
-    val start: String? = null,
-    val pages: SidebarPrefs? = null,
-    val overview: JsonElement? = null,
-) : ServerEvent
+data class NavigationEvent(val record: NavigationRecord) : ServerEvent {
+    constructor(start: String? = null, pages: SidebarPrefs? = null, overview: JsonElement? = null) :
+        this(NavigationRecord(start = start, pages = pages, overview = overview))
+
+    val start get() = record.start
+    val pages get() = record.pages
+    val overview get() = record.overview
+}
 
 /** Broadcast when the default manager updates the Workspace Board (`server/internal/assistant/workspace_board.go`). */
 @Serializable
@@ -408,11 +435,19 @@ private fun decodeWorkspaceBoardSettingsEvent(obj: JsonObject): WorkspaceBoardSe
     manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
 )
 
-private fun decodeNavigationEvent(obj: JsonObject): NavigationEvent = NavigationEvent(
-    start = (obj["start"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
-    pages = decodeSidebarPrefsOrNull(obj["pages"]),
-    overview = obj["overview"]?.takeUnless { it is JsonNull },
-)
+private fun decodeMeetingLiveEvent(obj: JsonObject): MeetingLiveEvent {
+    val recordingId = (obj["recording_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+    val changed = (obj["changed"] as? JsonArray)?.mapNotNull { element ->
+        (element as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+    }.orEmpty()
+    val revs = (obj["revs"] as? JsonObject)?.entries?.mapNotNull { (key, value) ->
+        val primitive = (value as? JsonPrimitive)?.takeUnless { it.isString } ?: return@mapNotNull null
+        val rev = primitive.longOrNull ?: primitive.doubleOrNull?.takeIf { it.isFinite() }?.toLong() ?: return@mapNotNull null
+        key to rev
+    }?.toMap().orEmpty()
+    val manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content
+    return MeetingLiveEvent(recordingId = recordingId, changed = changed, revs = revs, manager = manager)
+}
 
 /** A malformed optional extension payload degrades to the ordinary alert instead of dropping the whole event. */
 private fun decodeNotifyEvent(json: Json, obj: JsonObject): NotifyEvent {
@@ -467,9 +502,13 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "extension_ui", "plugin_ui" -> input.json.decodeFromJsonElement<ExtensionUiEvent>(obj).also {
                 require(it.invalidate || !it.id.isNullOrEmpty()) { "A badge names its UI" }
             }
+            "extensions.web_bundle_grant_revoked" -> input.json.decodeFromJsonElement<WebBundleGrantRevoked>(obj).also {
+                require(it.grantId.isNotBlank())
+            }
             "extension_ui_stream" -> ExtensionUiStreamEvent(NativeStreamSchema.parse(obj.toString(), "UIStreamServerEnvelope"))
             "hub_update" -> input.json.decodeFromJsonElement<HubUpdateEvent>(obj)
             "kb_selection" -> input.json.decodeFromJsonElement<KnowledgeSelectionEvent>(obj)
+            "meeting_live" -> decodeMeetingLiveEvent(obj)
             "managers" -> ManagersEvent
             "counts" -> decodeCountsEvent(obj)
             "subscription" -> input.json.decodeFromJsonElement<SubscriptionEvent>(obj)
@@ -483,6 +522,9 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 require(it.testId.isNotBlank() && it.dueAt.isNotBlank() && it.sentAt.isNotBlank())
             }
             "delta" -> input.json.decodeFromJsonElement<DeltaEvent>(obj)
+            "live" -> input.json.decodeFromJsonElement<LiveEvent>(obj).also {
+                require(it.machineId.isNotBlank() && it.sessionId.isNotBlank()) { "A live event names its session" }
+            }
             "screen" -> input.json.decodeFromJsonElement<ScreenEvent>(obj)
             "tool_call" -> input.json.decodeFromJsonElement<ToolCallEvent>(obj)
             "hook_event" -> input.json.decodeFromJsonElement<HookEvent>(obj)
@@ -498,8 +540,11 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             "directions" -> DirectionsEvent
             "assistant_pages" -> AssistantPagesEvent
             "assistant_settings" -> input.json.decodeFromJsonElement<AssistantSettingsChangedEvent>(obj)
+            "assistant_watches" -> AssistantWatchesEvent(
+                manager = (obj["manager"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+            )
             "model_profile" -> input.json.decodeFromJsonElement<ModelProfileChangedEvent>(obj)
-            "navigation" -> decodeNavigationEvent(obj)
+            "navigation" -> NavigationEvent(NavigationWire.decode(JsonObject(obj - "type")))
             "workspace_board" -> decodeWorkspaceBoardEvent(obj)
             "workspace_board_settings" -> decodeWorkspaceBoardSettingsEvent(obj)
             "task_plan" -> input.json.decodeFromJsonElement<TaskPlanEvent>(obj)
@@ -549,8 +594,10 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is NotifyEvent -> "notify" to output.json.encodeToJsonElement(value)
             is ExtensionUiStreamEvent -> "extension_ui_stream" to value.raw
             is ExtensionUiEvent -> "extension_ui" to output.json.encodeToJsonElement(value)
+            is WebBundleGrantRevoked -> "extensions.web_bundle_grant_revoked" to output.json.encodeToJsonElement(value)
             is HubUpdateEvent -> "hub_update" to output.json.encodeToJsonElement(value)
             is KnowledgeSelectionEvent -> "kb_selection" to output.json.encodeToJsonElement(value)
+            is MeetingLiveEvent -> "meeting_live" to output.json.encodeToJsonElement(value)
             ManagersEvent -> "managers" to JsonObject(emptyMap())
             is CountsEvent -> "counts" to buildJsonObject {
                 put("manager", value.manager)
@@ -561,6 +608,7 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is ExtensionAuthEvent -> "extension_auth" to output.json.encodeToJsonElement(value)
             is LockTestEvent -> "lock_test" to output.json.encodeToJsonElement(value)
             is DeltaEvent -> "delta" to output.json.encodeToJsonElement(value)
+            is LiveEvent -> "live" to output.json.encodeToJsonElement(value)
             is ScreenEvent -> "screen" to output.json.encodeToJsonElement(value)
             is ToolCallEvent -> "tool_call" to output.json.encodeToJsonElement(value)
             is HookEvent -> "hook_event" to output.json.encodeToJsonElement(value)
@@ -571,12 +619,15 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
             is SavedPromptsEvent -> "assistant_saved_prompts" to output.json.encodeToJsonElement(value)
             is StarredMessagesEvent -> "assistant_starred" to output.json.encodeToJsonElement(value)
             is ConversationTopicsEvent -> "conversation_topics" to output.json.encodeToJsonElement(value)
-            is NavigationEvent -> "navigation" to output.json.encodeToJsonElement(value)
+            is NavigationEvent -> "navigation" to NavigationWire.json(value.record)
             is WorkspaceBoardEvent -> "workspace_board" to output.json.encodeToJsonElement(value)
             is WorkspaceBoardSettingsEvent -> "workspace_board_settings" to output.json.encodeToJsonElement(value)
             DirectionsEvent -> "directions" to JsonObject(emptyMap())
             AssistantPagesEvent -> "assistant_pages" to JsonObject(emptyMap())
             is AssistantSettingsChangedEvent -> "assistant_settings" to output.json.encodeToJsonElement(value)
+            is AssistantWatchesEvent -> "assistant_watches" to buildJsonObject {
+                value.manager?.takeIf(String::isNotBlank)?.let { put("manager", it) }
+            }
             is ModelProfileChangedEvent -> "model_profile" to output.json.encodeToJsonElement(value)
             is TaskPlanEvent -> "task_plan" to output.json.encodeToJsonElement(value)
             is AssistantViewEvent -> "assistant_view" to output.json.encodeToJsonElement(value)

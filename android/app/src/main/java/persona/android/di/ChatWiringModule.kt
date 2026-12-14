@@ -77,7 +77,7 @@ object ChatWiringModule {
             }
             val host = AssistantHostBindings(active.scope.path, active.assistantManagement, active.drafts,
                 active.coroutineScope, available, machines, conversations, active.mainSender, hello = active.connection.currentHello,
-                connection = active.connection, chatContent = { key, options ->
+                connection = active.connection, agentShares = active.agentShares, chatContent = { key, options ->
                 ChatDestination(ChatRoute(key.machineId, key.sessionId,
                     kind = if (options.assistant) ConversationKind.Assistant else ConversationKind.Agent), navigator,
                     renderStyle = if (options.assistant) ChatRenderStyle.Assistant else ChatRenderStyle.Agent,
@@ -97,8 +97,10 @@ object ChatWiringModule {
 internal suspend fun createChatWiring(
     data: ScopedHubData, repositories: ChatDataRepositories,
     connection: OkHttpHubConnection, group: persona.core.contracts.api.HubConnection, isCurrent: () -> Boolean,
+    usage: suspend () -> List<persona.core.contracts.api.UsageAccount>,
     /** The phone's own delete for Undo on a calendar quick result (iOS `CalendarTool.remove`); null: no Undo. */
     quickResults: PhoneQuickResults? = null,
+    translationSettings: TranslationSettings? = null,
 ): ChatAppBindings {
     fun current() = isCurrent()
     val composer = data.messages.connectComposer { transport ->
@@ -127,14 +129,17 @@ internal suspend fun createChatWiring(
             HttpAgentCreationService(data.scope.path, route.endpoint.url, connection.token, connection.http.client,
                 isCurrent = { current() && connection.route.value == route })
         },
-        usage = { persona.core.hub.HttpMachineManagement(connection).usageWindows() },
+        usage = usage,
         // Recent targets of Forward live in the pairing's own preferences, erased with it (#3901).
         forwardMemory = PreferencesForwardMemory(data.listPreferences),
         tasks = persona.core.domain.tasks.TasksStore(persona.core.hub.HttpTasksApi(connection), group, data.coroutineScope,
             repositories.snapshots.todoCache(), quickResults = quickResults),
         execution = persona.core.hub.HttpExecutionConfig(connection),
         review = persona.core.hub.HttpReviewApi(connection, ::current),
-        uiPlacements = persona.core.hub.UIPlacementsReader(data.coroutineScope, connection))
+        uiPlacements = persona.core.hub.UIPlacementsReader(data.coroutineScope, connection),
+        translation = HttpTranslationTransport(connection),
+        translationSettings = translationSettings,
+        skillCatalog = HttpSkillCatalogApi(connection, ::current))
 }
 
 /** Resolve each operation against the current route and reject late replies from a previous route. */
@@ -162,15 +167,16 @@ private class RoutedAssistantManagement(
     override suspend fun modelRoles() = api().modelRoles()
     override suspend fun saveModelRole(id: String, input: ModelRoleSaveInput) = api().saveModelRole(id, input)
     override suspend fun deleteModelRole(id: String, revision: Long) = api().deleteModelRole(id, revision)
-    override suspend fun modelLedBundlePreview() = api().modelLedBundlePreview()
-    override suspend fun applyModelLedBundle(request: ModelLedBundleApplyRequest) = api().applyModelLedBundle(request)
     override suspend fun launchers(machineId: String) = api().launchers(machineId)
     override suspend fun assistantLaunchers(machineId: String) = api().assistantLaunchers(machineId)
     override suspend fun assistantLauncherList(machineId: String) = api().assistantLauncherList(machineId)
     override suspend fun assistantLauncherList(machineId: String, refresh: Boolean) = api().assistantLauncherList(machineId, refresh)
     override suspend fun mainAssistantLauncherList(machineId: String, refresh: Boolean) = api().mainAssistantLauncherList(machineId, refresh)
+    override suspend fun taskLauncherList(machineId: String, refresh: Boolean) = api().taskLauncherList(machineId, refresh)
     override suspend fun launcherModels(machineId: String, launcher: String) = api().launcherModels(machineId, launcher)
+    override suspend fun launcherModels(machineId: String, launcher: String, refresh: Boolean) = api().launcherModels(machineId, launcher, refresh)
     override suspend fun setModelPick(session: SessionKey, pick: persona.core.contracts.ModelPick) = api().setModelPick(session, pick)
+    override suspend fun setModelPickPinned(session: SessionKey, pinned: Boolean) = api().setModelPickPinned(session, pinned)
     override suspend fun clearModelPick(session: SessionKey) = api().clearModelPick(session)
     override suspend fun lastGoodModel(session: SessionKey) = api().lastGoodModel(session)
     override suspend fun restoreLastGoodModel(session: SessionKey) = api().restoreLastGoodModel(session)
@@ -188,16 +194,23 @@ private class RoutedAssistantManagement(
     override suspend fun renameConversation(session: SessionKey, title: String) = api().renameConversation(session, title)
     override suspend fun makeDirection(session: SessionKey) = api().makeDirection(session)
     override suspend fun endDirection(session: SessionKey) = api().endDirection(session)
+    override suspend fun pinConversation(session: SessionKey) = api().pinConversation(session)
+    override suspend fun unpinConversation(session: SessionKey) = api().unpinConversation(session)
+    override suspend fun endDirectionAndPin(session: SessionKey) = api().endDirectionAndPin(session)
     override suspend fun newMainConversation(carrySummary: Boolean, expect: String?) =
         api().newMainConversation(carrySummary, expect)
     override suspend fun clearMainConversation(expect: String?) = api().clearMainConversation(expect)
     override suspend fun tasks() = api().tasks()
+    override suspend fun tasks(tag: String?) = api().tasks(tag)
     override suspend fun saveTask(task: ScheduledTask) = api().saveTask(task)
+    override suspend fun patchTask(id: String, patch: ScheduledTaskPatch) = api().patchTask(id, patch)
     override suspend fun deleteTask(id: String) = api().deleteTask(id)
     override suspend fun runTask(id: String) = api().runTask(id)
     override suspend fun freshTask(id: String) = api().freshTask(id)
     override suspend fun previewCron(expression: String) = api().previewCron(expression)
     override suspend fun revokeTaskStartGrant(id: String, kind: String?) = api().revokeTaskStartGrant(id, kind)
+    override suspend fun skipNextTask(id: String, at: String) = api().skipNextTask(id, at)
+    override suspend fun clearSkipNextTask(id: String, at: String, token: String) = api().clearSkipNextTask(id, at, token)
     override suspend fun runs() = api().runs()
     override suspend fun notes() = api().notes()
     override suspend fun setNotes(text: String) = api().setNotes(text)
@@ -214,6 +227,10 @@ private class RoutedAssistantManagement(
     override suspend fun revokeAlwaysGrant(session: SessionKey, keyHash: String) = api().revokeAlwaysGrant(session, keyHash)
     override suspend fun standingAuthorizations() = api().standingAuthorizations()
     override suspend fun revokeStandingAuthorization(id: String) = api().revokeStandingAuthorization(id)
+    override suspend fun watches() = api().watches()
+    override suspend fun pauseWatch(id: String) = api().pauseWatch(id)
+    override suspend fun resumeWatch(id: String) = api().resumeWatch(id)
+    override suspend fun deleteWatch(id: String) = api().deleteWatch(id)
     override suspend fun tracks() = api().tracks()
     override suspend fun trackKinds() = api().trackKinds()
     override suspend fun createTrack(track: TrackCreate) = api().createTrack(track)

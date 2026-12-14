@@ -90,9 +90,13 @@ func (ps *extensions) localizeUI(l i18n.Lang, places []UIPlace) []UIPlace {
 	return places
 }
 
-func (hp *hubExtension) hasUI() bool { return hp != nil && (hp.proc != nil || hp.builtinUI != nil) }
+func (hp *hubExtension) hasUI() bool { return hp != nil && hp.proc != nil }
 
-func (ps *extensions) uiPlaces(placement, base, platform string) []UIPlace {
+func hasUIPlaces(provider *extension.Extension) bool {
+	return provider != nil && provider.Full != nil && len(provider.Full.Contributes["ui"]) != 0
+}
+
+func (ps *extensions) uiPlaces(placement, base, platform string, caps extwire.UICapabilities) []UIPlace {
 	out := []UIPlace{}
 	if ps == nil {
 		return out
@@ -133,12 +137,12 @@ func (ps *extensions) uiPlaces(placement, base, platform string) []UIPlace {
 			case u.Placement == "inbox_item" && (hp == nil || !ps.servesConnector(hp, u.Connector)):
 				continue
 			}
-			selected, available := p.Manifest.UIFor(items, u, platform)
+			selected, available := p.Manifest.UIForCapabilities(items, u, platform, caps)
 			if !available {
 				continue
 			}
 			custom := selected.WebBundle.Tier != ""
-			if custom && p.ReviewableWebBundle(selected.ID) == nil {
+			if custom && p.ActiveWebBundle(selected.ID) == nil {
 				selected, available = p.Manifest.DeclarativeUIFor(items, u, platform)
 				custom = false
 			}
@@ -246,7 +250,8 @@ type uiRequest struct {
 		Platform string `json:"platform,omitempty"`
 		Size     string `json:"size,omitempty"`
 		// UIVersion is the UI version the app draws: 1 (the first eight items) when it says nothing.
-		UIVersion int `json:"ui_version,omitempty"`
+		UIVersion                 int      `json:"ui_version,omitempty"`
+		ConversationPresentations []string `json:"conversation_presentations,omitempty"`
 		// Unsupported lists component types this client cannot render even within UIVersion (e.g. ["scene"]).
 		Unsupported []string `json:"unsupported,omitempty"`
 		// Assistant is the name the app shows for the assistant (its "Ask {name}…"), sent only to the manager's own
@@ -299,6 +304,12 @@ func (h *Manager) uiParams(item extension.UIItem, slot extension.UISlot, in uiRe
 	c := in.Context
 	out := extension.UIParams{Contribution: item.ID, State: in.State, Placement: item.Placement, Size: slot.Size,
 		UIVersion: min(max(c.UIVersion, 1), extension.UIVersion)}
+	for _, name := range c.ConversationPresentations {
+		presentation := wire.WorkspacePresentation(name)
+		if presentation.Valid() && !slices.Contains(out.ConversationPresentations, presentation) {
+			out.ConversationPresentations = append(out.ConversationPresentations, presentation)
+		}
+	}
 	if c.Size == extension.SizeCompact || c.Size == extension.SizeFull {
 		out.Size = c.Size
 	}
@@ -340,7 +351,7 @@ func (h *Manager) withUI(ctx context.Context, id, uiID string, in uiRequest, cal
 	var res extension.ActionResult
 	p := h.extensions.reg.Get(id)
 	hp := h.extensions.get(id)
-	if p == nil || !p.Record.Enabled || !hp.hasUI() || hp.builtinUI != nil && principalOf(ctx).Extension != "" {
+	if p == nil || !p.Record.Enabled || !hp.hasUI() || principalOf(ctx).Extension != "" && slices.Contains(p.Record.Granted.Hub, extension.ScopeMachineUsageRead) {
 		return res, errNoExtension
 	}
 	items := p.Manifest.UIs()
@@ -452,13 +463,12 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 		if result, handled, err := h.pageLegacy(ctx, p, hp, item, slot, params, in); handled {
 			return result, err
 		}
+		origin := p.Manifest
 		method := "ui.render"
 		if in.Action != "" {
 			method = "ui.action"
 			// The owner acts on a full-access device: a write this action makes may be stored as theirs.
-			if hp.builtinUI == nil {
-				params.OwnerUIToken = h.ownerUITokenFor(id)
-			}
+			params.OwnerUIToken = h.ownerUITokenFor(id)
 		}
 		budget := uiTimeout
 		if in.Action != "" {
@@ -467,20 +477,7 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 		cctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 		var out json.RawMessage
-		var err error
-		if hp.builtinUI != nil {
-			// The built-in renderer only receives the public UI parameters.
-			params.OwnerUIToken = ""
-			view := hp.builtinUI(cctx, params)
-			if method == "ui.render" {
-				out, err = json.Marshal(view)
-			} else {
-				out, err = json.Marshal(extension.ActionResult{View: view})
-			}
-		} else {
-			err = hp.proc.Call(cctx, method, params, &out)
-		}
-		if err != nil {
+		if err := hp.proc.Call(cctx, method, params, &out); err != nil {
 			var re *rpc.Error
 			if errors.As(err, &re) {
 				if re.Code == extension.CodeUnsupported {
@@ -517,8 +514,9 @@ func (h *Manager) uiCall(ctx context.Context, id, uiID string, in uiRequest) (ex
 			res.View = &v
 			return res, nil
 		}
-		if err := json.Unmarshal(out, &res); err != nil {
-			return res, err
+		res, _, err := h.decodeUIActionResult(origin, params, out)
+		if err != nil {
+			return extension.ActionResult{}, err
 		}
 		if res.View != nil {
 			if err := fit(res.View); err != nil {
@@ -707,7 +705,8 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 				base = gw.base
 			}
 		}
-		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r)))
+		caps := principalOf(r.Context()).UICapabilities
+		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r), caps))
 		pagesOverview := r.URL.Query().Get("pages_overview") == "1"
 		places = append(places, h.pagesPlaces(r, placement, pagesOverview)...) // the assistant's pages, after the extensions' own (pages_hook.go)
 		if h.opts.LegacyUIPlaces != nil {
@@ -830,19 +829,23 @@ func (ps *extensions) invalidate(hp *hubExtension, p *extension.Extension, param
 	if len(params) > 0 && json.Unmarshal(params, &ev) != nil {
 		return
 	}
+	ps.invalidateUI(hp, p, ev.Contribution)
+}
+
+func (ps *extensions) invalidateUI(hp *hubExtension, p *extension.Extension, contribution string) {
 	in := &hp.invalid
 	in.mu.Lock()
 	defer in.mu.Unlock()
 	if in.retired {
 		return
 	}
-	if ev.Contribution != "" {
-		matches := func(u extension.UIItem) bool { return u.ID == ev.Contribution }
+	if contribution != "" {
+		matches := func(u extension.UIItem) bool { return u.ID == contribution }
 		if !slices.ContainsFunc(p.Manifest.UIs(), matches) {
 			// Disabled contributions are still in the installed manifest. An undeclared ID is a diagnostic once per runtime.
 			if !in.warned && !slices.ContainsFunc(p.Full.UIs(), matches) {
 				in.warned = true
-				ps.logf("extension %s: ui.invalidate for %q, which it does not have: dropped", p.Record.ID, ev.Contribution)
+				ps.logf("extension %s: ui.invalidate for %q, which it does not have: dropped", p.Record.ID, contribution)
 			}
 			return
 		}
@@ -851,7 +854,7 @@ func (ps *extensions) invalidate(hp *hubExtension, p *extension.Extension, param
 		in.pending = map[string]bool{}
 		in.timer = time.AfterFunc(invalidateWait, func() { ps.tellInvalid(hp, p) })
 	}
-	in.pending[ev.Contribution] = true
+	in.pending[contribution] = true
 }
 
 // tellInvalid tells the apps what the current runtime said changed in the last second.
@@ -880,7 +883,7 @@ func (ps *extensions) tellInvalid(hp *hubExtension, p *extension.Extension) {
 			continue
 		}
 		for _, platform := range wire.Platforms {
-			if page, ok := p.Manifest.UIFor(items, item, platform); ok && ids[page.ID] {
+			if page, ok := p.Manifest.DeclarativeUIFor(items, item, platform); ok && ids[page.ID] {
 				aliases = append(aliases, item.ID)
 				break
 			}

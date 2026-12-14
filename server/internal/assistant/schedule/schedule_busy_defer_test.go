@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -41,8 +42,17 @@ type busyScheduleHost struct {
 	calls  []busyCallRecord
 	sendFn func(rec busyCallRecord) error
 	pushes []assistantwire.Notification
+	// pushRunArgs records the runID/runStatus each PushRoutine carried, in push order.
+	pushRunArgs []busyPushRunArg
 
 	startConvCalls atomic.Int32
+}
+
+// busyPushRunArg is the run linkage of one PushRoutine call.
+type busyPushRunArg struct {
+	runID     string
+	runStatus assistantwire.NotificationRunStatus
+	taskID    string
 }
 
 // busyModelsHost answers the narrow models.Host surface taskRunSnapshot reaches for a task purpose.
@@ -60,7 +70,7 @@ func (h *busyModelsHost) Settings(context.Context) models.SettingsView { return 
 func (h *busyModelsHost) TaskViews(context.Context) []assistantwire.TaskView {
 	return []assistantwire.TaskView{{ID: h.taskID, Label: "Busy task", Repeat: "once", Enabled: true, MachineID: "mac"}}
 }
-func (h *busyModelsHost) TaskModelBaseline(context.Context, string) (assistantwire.ModelBinding, error) {
+func (h *busyModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
 	return assistantwire.ModelBinding{Provider: "launcher.claude"}, nil
 }
 
@@ -74,7 +84,7 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 	mh := &busyModelsHost{store: base.MemStore(), taskID: taskID}
 	mc := models.New(mh)
 	h := &busyScheduleHost{t: t, base: base, models: mc}
-	c := New(h)
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine)
 	c.sched.Loaded = true
 	// Fast backoff ladder for the in-process retry tests; production uses scheduledrun.BusyRetryDelay.
 	c.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
@@ -106,25 +116,21 @@ func (h *busyScheduleHost) Device(ctx context.Context, id string) (assistantwire
 	return h.base.Device(ctx, id)
 }
 func (h *busyScheduleHost) KnownMain(context.Context) (string, bool) { return "main-chat", true }
-func (h *busyScheduleHost) OwnersPresent(time.Time) map[string]time.Time {
-	return nil
-}
-func (h *busyScheduleHost) RunHold(map[string]time.Time, Task, time.Time, time.Time) time.Duration {
-	return 0
+func (h *busyScheduleHost) OwnerHold(time.Time) func(Task, time.Time) time.Duration {
+	return noOwnerHold
 }
 func (h *busyScheduleHost) Models() *models.Component { return h.models }
 func (h *busyScheduleHost) DefaultPermissionMode(context.Context) string {
 	return "default"
 }
-func (h *busyScheduleHost) KbReady(context.Context) bool         { return false }
-func (h *busyScheduleHost) IsStopping() bool                     { return false }
-func (h *busyScheduleHost) StoreInstalled() bool                 { return true }
-func (h *busyScheduleHost) SnapshotOld()                         {}
-func (h *busyScheduleHost) PublishSessions(string)               {}
-func (h *busyScheduleHost) NoteReportTurn(string)                {}
-func (h *busyScheduleHost) NoteAsked(string)                     {}
-func (h *busyScheduleHost) PageStatusChanged(string)             {}
-func (h *busyScheduleHost) ClearConversationOriginDevice(string) {}
+func (h *busyScheduleHost) TaskKnowledge(context.Context) (string, bool) { return "", false }
+func (h *busyScheduleHost) IsStopping() bool                             { return false }
+func (h *busyScheduleHost) StoreInstalled() bool                         { return true }
+func (h *busyScheduleHost) SnapshotOld()                                 {}
+func (h *busyScheduleHost) PublishSessions(string)                       {}
+func (h *busyScheduleHost) NoteReportTurn(string)                        {}
+func (h *busyScheduleHost) NoteAsked(string)                             {}
+func (h *busyScheduleHost) ClearConversationOriginDevice(string)         {}
 func (h *busyScheduleHost) DirectionClearInProgress(context.Context, string, string) bool {
 	return false
 }
@@ -150,11 +156,18 @@ func (h *busyScheduleHost) ErrNotReady() error                           { retur
 func (h *busyScheduleHost) ScheduleFailureTarget(context.Context, Task) (string, bool) {
 	return "", false
 }
-func (h *busyScheduleHost) PushRoutine(_ context.Context, _ string, n assistantwire.Notification, _, _, _ string, _ assistantwire.NotificationRunStatus, _ string, _ bool) error {
+func (h *busyScheduleHost) PushRoutine(_ context.Context, _ string, n assistantwire.Notification, taskID, _, runID string, runStatus assistantwire.NotificationRunStatus, _ string, _ bool) error {
 	h.mu.Lock()
 	h.pushes = append(h.pushes, n)
+	h.pushRunArgs = append(h.pushRunArgs, busyPushRunArg{runID: runID, runStatus: runStatus, taskID: taskID})
 	h.mu.Unlock()
 	return nil
+}
+
+func (h *busyScheduleHost) pushRunArgAt(i int) busyPushRunArg {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.pushRunArgs[i]
 }
 func (h *busyScheduleHost) StartTaskConversation(context.Context, Task, string, TaskExecution, string) (proto.Session, error) {
 	h.startConvCalls.Add(1)
@@ -166,9 +179,6 @@ func (h *busyScheduleHost) LastTurnItems(context.Context, string, string) ([]pro
 
 // Full-dispatch path seams: the real root Service supplies these; the focused harness uses safe defaults so the
 // RunDue -> runTaskTracked -> source-send path reaches the scripted Call without a nil embedded Host dispatch.
-func (h *busyScheduleHost) PrepareRoutineFacts(_ context.Context, _ *Task, _ time.Time, _ func() bool) bool {
-	return false // no Facts/Report handoff: continue the normal dispatch
-}
 func (h *busyScheduleHost) GateRun(context.Context, Task) error                         { return nil }
 func (h *busyScheduleHost) RetargetFormerMainTask(context.Context, *Task, *ScheduleRun) {}
 func (h *busyScheduleHost) WorkoutPromptNow(_ context.Context, t Task) (Task, string) {
@@ -435,6 +445,49 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 		waitForBusyCondition(t, 5*time.Second, "legacy retry send", func() bool { return h.sendCount() >= 2 })
 	})
 
+	// A Codex conversation whose turn still holds its thread's writer refuses to reopen it (-32600 active writer).
+	// Nothing was delivered: the follow-up waits like conversation_send's queue instead of failing.
+	for _, writer := range []struct {
+		name string
+		err  error
+	}{
+		{"codex writer busy defers", &rpc.Error{Code: assistantwire.CodeCodexWriterBusy, Message: "writer busy",
+			Data: json.RawMessage(`{"delivered":"none"}`)}},
+		{"older node's codex active writer text defers", &rpc.Error{Code: "internal",
+			Message: "codex (codex app-server) did not start: codex: thread example already has an active writer (-32600)"}},
+	} {
+		t.Run(writer.name, func(t *testing.T) {
+			task := newTask("fu-" + strings.ReplaceAll(writer.name, " ", "-"))
+			c, h, _ := newBusyScheduleHarness(t, task.ID, idle)
+			c.sched.Tasks = []Task{task}
+			var attempts atomic.Int32
+			h.sendFn = func(busyCallRecord) error {
+				if attempts.Add(1) == 1 {
+					return writer.err
+				}
+				return nil
+			}
+			c.RunDue(t.Context(), base)
+			waitForBusyCondition(t, 5*time.Second, "writer refusal released with attempts=1", func() bool {
+				w, ok := busyDispatchDoc(t, c, task.ID)
+				return ok && w.Claim == "" && w.Dispatch.BusyAttempts == 1
+			})
+			for _, r := range busyTaskRuns(c, task.ID) {
+				if r.Status == RunFailed {
+					t.Fatalf("writer refusal recorded RunFailed: %+v", r)
+				}
+			}
+			waitForBusyCondition(t, 5*time.Second, "the retry after the writer refusal", func() bool { return h.sendCount() >= 2 })
+			calls := h.sendCalls()
+			if calls[0].params["once_id"] != calls[1].params["once_id"] || calls[1].params["session_id"] != "chat-1" {
+				t.Fatalf("retry changed its target or once_id: %v vs %v", calls[0].params, calls[1].params)
+			}
+			if h.startConvCalls.Load() != 0 {
+				t.Fatal("writer refusal fell back to a new conversation")
+			}
+		})
+	}
+
 	t.Run("rebuilt component recovers the persisted wait and delivers", func(t *testing.T) {
 		task := newTask("fu-restart-busy")
 		// One base/store shared by the pre-restart seed and the rebuilt component.
@@ -464,7 +517,7 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 		}
 		mh := &busyModelsHost{store: mem, taskID: task.ID}
 		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh)}
-		c2 := New(h2)
+		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine)
 		c2.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
 		c2.busyBudget = func(string, int) time.Duration { return 30 * time.Minute }
 		if !c2.RestoreDelayedWaits(t.Context()) {
@@ -485,6 +538,71 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 	})
 }
 
+func TestOneOffSourceFollowupRuntimeRefusalWaitsForIdleEdge(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	task := Task{
+		ID: "fu-runtime-refusal", Title: "Runtime unavailable", Prompt: "follow up", Repeat: RepeatOnce, Enabled: true,
+		At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant",
+	}
+	idle := proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle}
+	c, h, b := newBusyScheduleHarness(t, task.ID, idle)
+	c.busyRetryDelay = func(int) time.Duration { return 10 * time.Minute }
+	c.sched.Tasks = []Task{task}
+	var attempts atomic.Int32
+	h.sendFn = func(busyCallRecord) error {
+		if attempts.Add(1) == 1 {
+			return &rpc.Error{
+				Code: "agy_mcp_unavailable", Message: "MCP unavailable",
+				Data: json.RawMessage(`{"delivered":"none","retryable":true}`),
+			}
+		}
+		return nil
+	}
+
+	c.RunDue(t.Context(), now)
+	key := [2]string{task.MachineID, task.SessionID}
+	var wake *busyWake
+	waitForBusyCondition(t, 5*time.Second, "released dispatch and registered waiter", func() bool {
+		w, ok := busyDispatchDoc(t, c, task.ID)
+		if !ok || w.Claim != "" || w.Dispatch.BusyAttempts != 1 {
+			return false
+		}
+		c.busyMu.Lock()
+		defer c.busyMu.Unlock()
+		for waiter := range c.busyWaiters[key] {
+			wake = waiter
+			return true
+		}
+		return false
+	})
+	for range 3 {
+		c.SessionsUpdated("mac", []proto.Session{idle})
+	}
+	settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+
+	working := idle
+	working.Status, working.State = proto.StatusWorking, proto.StateWorking
+	b.SetSessions("mac", working)
+	c.SessionsUpdated("mac", []proto.Session{working})
+	select {
+	case <-wake.ch:
+		t.Fatal("retry woke before the target went from working to idle")
+	default:
+	}
+	b.SetSessions("mac", idle)
+	c.SessionsUpdated("mac", []proto.Session{idle})
+
+	waitForBusyCondition(t, 5*time.Second, "the recorded source run after the idle edge", func() bool {
+		return len(busyTaskRuns(c, task.ID)) > 0
+	})
+	if got := h.sendCount(); got != 2 {
+		t.Fatalf("send count after idle edge = %d, want 2", got)
+	}
+	if runs := busyTaskRuns(c, task.ID); len(runs) != 1 || runs[0].Status != RunOK || runs[0].SessionID != task.SessionID {
+		t.Fatalf("expected one successful run in the source conversation, got %+v", runs)
+	}
+}
+
 // A busy refusal that persists past the 30m budget settles explicitly: one RunFailed with
 // DeliveryUnknown=false and a failure alert, and the delayed dispatch is removed instead of retrying forever.
 func TestOneOffBusyBudgetExhaustedAlertsExplicitly(t *testing.T) {
@@ -496,7 +614,7 @@ func TestOneOffBusyBudgetExhaustedAlertsExplicitly(t *testing.T) {
 	c.sched.Tasks = []Task{task}
 	h.sendFn = func(busyCallRecord) error { return busyRPCError("runner_still_running") }
 
-	started := time.Now().Add(-31 * time.Minute)
+	started := task.LastRun
 	w := DelayedWait{
 		ID: "wait-budget-exhausted", Kind: DelayedScheduledDispatch, Claim: "token-budget", At: time.Now().Add(time.Hour),
 		Dispatch: &ScheduledRunDispatch{
@@ -512,7 +630,7 @@ func TestOneOffBusyBudgetExhaustedAlertsExplicitly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c.dispatchClaimedScheduledRun(task, w, "token-budget", false)
+	c.dispatchClaimedScheduledRun(t.Context(), task, w, "token-budget", false)
 
 	var failed *ScheduleRun
 	for i := range c.sched.Runs {
@@ -670,10 +788,29 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	if h.pushes[0].ID == "" || h.pushes[0].Title == "" {
 		t.Fatalf("waiting-skip push incomplete: %+v", h.pushes[0])
 	}
+	// The notice must attach to this exact skipped run (not be left empty for session/time inference), carry the
+	// skipped status, and use the deterministic per-run notification id.
+	wantNotifID := waitingSkipNotifID("run-own-1")
+	if got := string(h.pushes[0].ID); got != wantNotifID {
+		t.Fatalf("skip notification id = %q, want deterministic %q", got, wantNotifID)
+	}
+	if got := h.pushRunArgAt(0); got.runID != "run-own-1" || got.runStatus != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("skip push run linkage = %+v, want run-own-1/skipped", got)
+	}
+	if got := waitingSkipNotifID("run-own-1"); got != wantNotifID {
+		t.Fatalf("skip id not deterministic: %q vs %q", got, wantNotifID)
+	}
+	if got := waitingSkipNotifID("run-own-2"); got == wantNotifID {
+		t.Fatal("different skipped runs must get different notification ids")
+	}
+	if got := waitingSkipNotifID(""); got == "" || got == wantNotifID {
+		t.Fatalf("empty run id must keep a fresh random ntf id, got %q", got)
+	}
 
 	// Manual "Run now" takes the same skip record but does not push the owner notice.
 	h.mu.Lock()
 	h.pushes = nil
+	h.pushRunArgs = nil
 	h.mu.Unlock()
 	run2 := ScheduleRun{ID: "run-own-2", Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK, Manual: true}
 	if _, err := c.skipOwnSessionBusy(t.Context(), task, run2, assistantwire.Device{ID: "mac", Name: "mac"}, true); err == nil {
@@ -681,6 +818,98 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	}
 	if h.pushCount() != 0 {
 		t.Fatalf("manual run must not send TellWaitingSkip push, got %d", h.pushCount())
+	}
+}
+
+// The production runTaskOnce shape leaves ScheduleRun.ID empty; SkipRunID/RecordRun assigns the id, and the
+// waiting-skip notice must carry that exact recorded id (not an empty string that record-time inference would resolve
+// to the previous run).
+func TestSkipOwnSessionBusyThreadsAssignedRunID(t *testing.T) {
+	task := Task{
+		ID: "rt-own-gen", Title: "Own-session routine", Prompt: "routine", Repeat: RepeatInterval, EveryMinutes: 30,
+		Enabled: true, MachineID: "mac", RunMachineID: "mac", RunSessionID: "own-gen",
+	}
+	needsYou := proto.Session{MachineID: "mac", SessionID: "own-gen", Status: proto.StatusDone, State: proto.StateNeedsYou, PendingInteractions: 1}
+	c, h, _ := newBusyScheduleHarness(t, task.ID, needsYou)
+	c.sched.Tasks = []Task{task}
+
+	run := ScheduleRun{Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK} // no ID, as runTaskOnce builds it
+	if _, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false); err == nil {
+		t.Fatal("skipOwnSessionBusy must return ErrTaskBusy")
+	}
+	var recordedID string
+	for i := range c.sched.Runs {
+		if c.sched.Runs[i].RefID == task.ID && c.sched.Runs[i].Status == RunSkipped {
+			recordedID = c.sched.Runs[i].ID
+		}
+	}
+	if recordedID == "" {
+		t.Fatal("recorded skip run has no id")
+	}
+	if h.pushCount() != 1 {
+		t.Fatalf("push count = %d, want 1", h.pushCount())
+	}
+	if got := h.pushRunArgAt(0).runID; got != recordedID {
+		t.Fatalf("push runID = %q, want the recorded skip run %q", got, recordedID)
+	}
+	if got := h.pushRunArgAt(0).runStatus; got != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("push runStatus = %q, want skipped", got)
+	}
+	if got := string(h.pushes[0].ID); got != waitingSkipNotifID(recordedID) {
+		t.Fatalf("notification id = %q, want deterministic %q for run %q", got, waitingSkipNotifID(recordedID), recordedID)
+	}
+}
+
+// The durable busy-defer budget-exhausted recurring path records a RunSkipped whose id is "run_<waitID>"; its
+// TellWaitingSkip must thread that same id and the deterministic notice id.
+func TestBusyBudgetExhaustedRecurringThreadsRunID(t *testing.T) {
+	task := Task{
+		ID: "rt-exhaust-skip", Title: "Exhausted routine", Prompt: "routine", Repeat: RepeatInterval, EveryMinutes: 30,
+		Enabled: true, MachineID: "mac", SessionID: "chat-ex", RunMachineID: "mac", RunSessionID: "chat-ex",
+	}
+	needsYou := proto.Session{MachineID: "mac", SessionID: "chat-ex", Status: proto.StatusDone, State: proto.StateNeedsYou, PendingInteractions: 1}
+	c, h, _ := newBusyScheduleHarness(t, task.ID, needsYou)
+	c.sched.Tasks = []Task{task}
+
+	started := time.Now().Add(-31 * time.Minute)
+	w := DelayedWait{
+		ID: "wait-exhaust-rec", Kind: DelayedScheduledDispatch, Claim: "token-ex", At: time.Now().Add(time.Hour),
+		Dispatch: &ScheduledRunDispatch{
+			TaskID: task.ID, Kind: task.Kind(), Repeat: task.Repeat, Title: task.Title,
+			Due: started.Add(-time.Minute), StartedAt: started, MachineID: "mac", SessionID: "chat-ex",
+			BusySince: time.Now().Add(-31 * time.Minute), BusyAttempts: 3,
+		},
+	}
+	if err := c.UpdateDelayedWaits(t.Context(), func(doc *DelayedWaitDoc) (bool, error) {
+		doc.Waits = append(doc.Waits, w)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c.settleBusyBudgetExhausted(t.Context(), task, w, "token-ex", errors.New("runner_still_running"), time.Now().UTC())
+
+	wantRunID := "run_" + w.ID
+	var found bool
+	for i := range c.sched.Runs {
+		if r := &c.sched.Runs[i]; r.RefID == task.ID && r.Status == RunSkipped {
+			found = true
+			if r.ID != wantRunID {
+				t.Fatalf("exhausted skip run id = %q, want %q", r.ID, wantRunID)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("budget-exhausted recurring path did not record RunSkipped")
+	}
+	if h.pushCount() != 1 {
+		t.Fatalf("push count = %d, want 1", h.pushCount())
+	}
+	if got := h.pushRunArgAt(0); got.runID != wantRunID || got.runStatus != assistantwire.NotificationRunStatusSkipped {
+		t.Fatalf("exhausted push linkage = %+v, want %s/skipped", got, wantRunID)
+	}
+	if got := string(h.pushes[0].ID); got != waitingSkipNotifID(wantRunID) {
+		t.Fatalf("exhausted notification id = %q, want %q", got, waitingSkipNotifID(wantRunID))
 	}
 }
 
@@ -695,21 +924,21 @@ func TestScheduledDispatchCarriesDeterministicOnceID(t *testing.T) {
 	idle := proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle}
 	c, h, _ := newBusyScheduleHarness(t, task.ID, idle)
 	c.sched.Tasks = []Task{task}
+	var attempts atomic.Int32
+	h.sendFn = func(busyCallRecord) error {
+		if attempts.Add(1) == 1 {
+			return busyRPCError("runner_still_running")
+		}
+		return nil
+	}
 
 	c.RunDue(t.Context(), base)
-	waitForBusyCondition(t, 5*time.Second, "first send", func() bool { return h.sendCount() == 1 })
+	waitForBusyCondition(t, 5*time.Second, "redelivery after a confirmed busy refusal", func() bool { return h.sendCount() == 2 })
 	wantOnce := scheduledrun.DispatchOnceID(task.ID, task.At, base)
 	if got := h.sendCalls()[0].params["once_id"]; got != wantOnce {
 		t.Fatalf("first once_id = %v, want %s", got, wantOnce)
 	}
 
-	w, ok := busyDispatchDoc(t, c, task.ID)
-	if !ok {
-		t.Fatal("persisted dispatch wait missing")
-	}
-	// Redeliver the same claimed occurrence (the at-least-once re-probe path) with the persisted claim token.
-	c.dispatchClaimedScheduledRun(task, w, w.Claim, false)
-	waitForBusyCondition(t, 5*time.Second, "redelivery send", func() bool { return h.sendCount() == 2 })
 	if got := h.sendCalls()[1].params["once_id"]; got != wantOnce {
 		t.Fatalf("redelivery once_id = %v, want same %s", got, wantOnce)
 	}
@@ -800,7 +1029,7 @@ func TestSessionsUpdatedWakesOnExitedSession(t *testing.T) {
 			working := proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusWorking, State: proto.StateWorking}
 			c, _, _ := newBusyScheduleHarness(t, "fu-exit", working)
 			key := [2]string{"mac", "chat-1"}
-			wake := c.registerBusyWaiter(key)
+			wake := c.registerBusyWaiter(key, true)
 			t.Cleanup(func() { c.unregisterBusyWaiter(key, wake) })
 			c.addBusyHold(key, "fu-exit")
 			// Drain any initial wakeup before triggering SessionsUpdated.

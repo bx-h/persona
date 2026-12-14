@@ -8,8 +8,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openAgentMore } from "../../test/agent-menu";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
+import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../../lib/compaction";
+import { CLEAR_MAIN_FEATURE } from "../../lib/main-clear";
 import { ASSISTANT_ASIDE_FEATURE } from "../../lib/side-chat";
-import type { Item, Session } from "../../lib/types";
+import { REVIEW_FEATURE, type Item, type Session } from "../../lib/types";
 import {
   uIPlacementID,
   uIPlacementManagerID,
@@ -23,17 +25,29 @@ import {
 import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
+  CONVERSATION_CLEAR,
+  CONVERSATION_COMPACT,
+  CONVERSATION_COPY_SESSION_ID,
+  CONVERSATION_DELETE,
   CONVERSATION_EXPORT,
   CONVERSATION_FILES,
   CONVERSATION_FIND,
+  CONVERSATION_GIT,
+  projectConversationHeaderPlacements,
+  resolveConversationHeaderPlacements,
   CONVERSATION_HEADER_REGION,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
+  CONVERSATION_MUTE,
   CONVERSATION_NEW_CHAT,
+  CONVERSATION_NEW_MAIN,
+  CONVERSATION_PIN,
   CONVERSATION_RENAME,
+  CONVERSATION_REVIEW_CHANGES,
   CONVERSATION_SESSION_OVERVIEW,
   CONVERSATION_SHARE,
   CONVERSATION_TASKS,
+  CONVERSATION_TERMINAL,
   type PlacementID,
 } from "./conversation-header-placements";
 
@@ -83,7 +97,7 @@ vi.mock("../../lib/ui-placements-client", async (original) => ({
 const { ChatView, Header } = await import("./ChatView");
 const { chooseManager } = await import("../../lib/manager-choice");
 const { applyCompleteSessions, reset, upsertSession } = await import("../../lib/store");
-const { closePanel, getPanel } = await import("../../lib/panel");
+const { closePanel, getPanel, openPanel } = await import("../../lib/panel");
 const { clearSidebarLocate, getPendingSidebarLocate } = await import("../../lib/sidebar-api");
 const { initI18n, t } = await import("../../i18n");
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -91,7 +105,7 @@ const { initI18n, t } = await import("../../i18n");
 const REGION = uIPlacementRegionID(CONVERSATION_HEADER_REGION);
 const OWNER = { kind: "hub_public" as const, hub_scope: "test-hub", manager_id: uIPlacementManagerID("carrier") };
 
-const SERVER_GLOBAL_ENTRIES: readonly [PlacementID, UIPlacementVisibility][] = [
+const PHASE3_GLOBAL_ENTRIES: readonly [PlacementID, UIPlacementVisibility][] = [
   [CONVERSATION_TASKS, "pinned"],
   [CONVERSATION_LOCATE_IN_SIDEBAR, "pinned"],
   [CONVERSATION_SESSION_OVERVIEW, "pinned"],
@@ -104,6 +118,20 @@ const SERVER_GLOBAL_ENTRIES: readonly [PlacementID, UIPlacementVisibility][] = [
   [CONVERSATION_RENAME, "more"],
   [CONVERSATION_EXPORT, "more"],
   [CONVERSATION_ARCHIVE, "more"],
+];
+
+const SERVER_GLOBAL_ENTRIES: readonly [PlacementID, UIPlacementVisibility][] = [
+  ...PHASE3_GLOBAL_ENTRIES,
+  [CONVERSATION_TERMINAL, "more"],
+  [CONVERSATION_COMPACT, "more"],
+  [CONVERSATION_CLEAR, "more"],
+  [CONVERSATION_NEW_MAIN, "more"],
+  [CONVERSATION_PIN, "more"],
+  [CONVERSATION_MUTE, "more"],
+  [CONVERSATION_GIT, "more"],
+  [CONVERSATION_REVIEW_CHANGES, "more"],
+  [CONVERSATION_COPY_SESSION_ID, "more"],
+  [CONVERSATION_DELETE, "more"],
 ];
 
 function makeServerRecommendationBaseline(): UIPlacementBucket[] {
@@ -239,6 +267,36 @@ afterEach(() => {
 });
 
 describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)", () => {
+  it("copies the bound AGY conversation from the header menu", async () => {
+    const uuid = "aaaaaaaa-0000-4000-8000-000000000001";
+    const writeText = vi.fn();
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const session = { ...agentSession, agent: "agy", session_id: "agy-w6g-p6", pane_id: "w6g:p6", aliases: [`agy-${uuid}`] };
+    applyCompleteSessions([session], [], { features: [AGENT_ARCHIVES_FEATURE] });
+    act(() => root.render(<ChatView mid="mac" sid={session.session_id} inPage />));
+    await flush();
+    await openMoreMenu();
+    allMenuLabels(true);
+    const copy = menuRows().find((row) => row.textContent?.includes(t("chat-chatview.copy_session_id")));
+    await act(async () => copy!.click());
+    expect(writeText).toHaveBeenCalledWith(uuid);
+  });
+
+  it("uses the existing overview button to return from a subagent opened from a card", async () => {
+    applyCompleteSessions([agentSession], []);
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+    act(() => openPanel({ kind: "subagent", mid: "mac", sid: "s1@child", from: "card" }));
+    const buttons = host.querySelectorAll<HTMLButtonElement>("[data-session-overview-trigger]");
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].classList.contains("bg-hover")).toBe(true);
+    expect(buttons[0].getAttribute("aria-pressed")).toBe("false");
+    act(() => buttons[0].click());
+    await flush();
+    expect(getPanel()).toBeNull();
+    expect(buttons[0].getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("preserves exact online defaults on old Hub (no placements) and pre-Phase-3 frozen baseline", async () => {
     applyCompleteSessions([agentSession], [], { features: [AGENT_ARCHIVES_FEATURE, ASSISTANT_ASIDE_FEATURE] });
 
@@ -251,7 +309,8 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(toolbarButtonByLabel(t("chat-chatview.session_overview"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeTruthy();
-    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeTruthy();
+    // Share defaults to More even without Hub placements — never a standalone top-bar button (#30772).
+    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeUndefined();
 
     await openMoreMenu();
     const oldHubLabels = allMenuLabels(true);
@@ -260,6 +319,22 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(oldHubLabels).toContain(t("chat-chatview.rename"));
     expect(oldHubLabels).toContain(t("chat-chatview.export"));
     expect(oldHubLabels).toContain(t("agentmenus.archive"));
+
+    // Clicking Share… inside ⋯ opens SharingDialog for the Agent session.
+    const fetched: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof globalThis.fetch>(async (url) => {
+        fetched.push(String(url));
+        return new Response(JSON.stringify({ shares: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    );
+    const shareRow = menuRows().find((r) => r.textContent?.includes(t("chat-chatview.share")));
+    expect(shareRow).toBeTruthy();
+    act(() => shareRow!.click());
+    await vi.waitFor(() => {
+      expect(fetched.some((u) => u.includes("/api/v1/agent-shares?machine=mac&session_id=s1"))).toBe(true);
+    });
 
     // Close menu and remount with frozen pre-Phase-3 baseline (only tasks in layout.baseline).
     act(() => root.unmount());
@@ -283,12 +358,14 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
     await flush();
 
-    // Adopted tasks honors its override (hidden), while the 11 unadopted entries keep exact online defaults.
+    // Adopted tasks honors its override (hidden), while the 11 unadopted entries keep defaults (Share in More).
     expect(toolbarButtonByLabel(t("sidepanel.conversation_tasks"))).toBeUndefined();
     expect(toolbarButtonByLabel(t("chat-chatview.locate_in_sidebar"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.session_overview"))).toBeTruthy();
     expect(toolbarButtonByLabel(t("chat-chatview.files"))).toBeTruthy();
-    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeTruthy();
+    expect(toolbarButtonByLabel(t("chat-chatview.share_button"))).toBeUndefined();
+    await openMoreMenu();
+    expect(allMenuLabels(true)).toContain(t("chat-chatview.share"));
   });
 
   it("projects all 12 entries on desktop with limit enforcement, custom order, pin, overflow, and hide", async () => {
@@ -531,5 +608,259 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
     expect(stopRow).toBeTruthy();
     act(() => stopRow!.click());
     expect(onInterrupt).toHaveBeenCalledOnce();
+  });
+
+  it("wires Phase 4-A0 header More entries (pin, mute, git, review-changes, copy-session-id, delete, terminal) with zero change on default and frozen pre-Phase-4 baselines", async () => {
+    // Omit AGENT_ARCHIVES_FEATURE so offerSessionDelete offers Delete chat alongside Review changes.
+    applyCompleteSessions([agentSession], [], { features: [REVIEW_FEATURE] });
+
+    // 1. Pre-Phase-4 frozen baseline (only the original 12 entries adopted): all 10 new entries keep exact online defaults.
+    const phase3Baseline: UIPlacementBucket[] = [
+      {
+        scope: uIPlacementScope("global"),
+        region_id: REGION,
+        limit: 4,
+        entries: PHASE3_GLOBAL_ENTRIES.map(([id, visibility]): UIPlacementEntry => ({
+          id: uIPlacementID(id),
+          visibility,
+          binding: { hosts: ["web"] },
+        })),
+      },
+    ];
+    managed.value = makeSnapshot([], phase3Baseline);
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await flush();
+
+    // Desktop toolbar does NOT promote any of the 10 More entries, and More menu keeps Pin, Mute, Review changes, Copy Session ID, Delete (and omits desktop Git).
+    expect(toolbarButtonByLabel(t("chat-chatview.pin"))).toBeUndefined();
+    expect(toolbarButtonByLabel(t("chat-chatview.mute"))).toBeUndefined();
+    expect(toolbarButtonByLabel("Git")).toBeUndefined();
+    expect(toolbarButtonByLabel(t("chat-chatview.review_changes"))).toBeUndefined();
+    expect(toolbarButtonByLabel(t("chat-chatview.copy_session_id"))).toBeUndefined();
+    expect(toolbarButtonByLabel(t("chat-chatview.delete_chat"))).toBeUndefined();
+
+    await openMoreMenu();
+    const frozenLabels = allMenuLabels(true);
+    expect(frozenLabels).toContain(t("chat-chatview.pin"));
+    expect(frozenLabels).toContain(t("chat-chatview.mute"));
+    expect(frozenLabels).toContain(t("chat-chatview.review_changes"));
+    expect(frozenLabels).toContain(t("chat-chatview.copy_session_id"));
+    expect(frozenLabels).toContain(t("chat-chatview.delete_chat"));
+    expect(frozenLabels).not.toContain("Git");
+
+    // 2. Live Phase 4-A0 projection: pin Git, Review changes, Pin, Copy Session ID in custom order; hide Mute and Delete.
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      managed.value = makeSnapshot([
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: REGION,
+          limit: 4,
+          order: [
+            uIPlacementID(CONVERSATION_GIT),
+            uIPlacementID(CONVERSATION_REVIEW_CHANGES),
+            uIPlacementID(CONVERSATION_PIN),
+            uIPlacementID(CONVERSATION_COPY_SESSION_ID),
+            uIPlacementID(CONVERSATION_TASKS),
+            uIPlacementID(CONVERSATION_LOCATE_IN_SIDEBAR),
+            uIPlacementID(CONVERSATION_SESSION_OVERVIEW),
+            uIPlacementID(CONVERSATION_FILES),
+          ],
+          entries: [
+            { id: uIPlacementID(CONVERSATION_GIT), visibility: "pinned" },
+            { id: uIPlacementID(CONVERSATION_REVIEW_CHANGES), visibility: "pinned" },
+            { id: uIPlacementID(CONVERSATION_PIN), visibility: "pinned" },
+            { id: uIPlacementID(CONVERSATION_COPY_SESSION_ID), visibility: "pinned" },
+            { id: uIPlacementID(CONVERSATION_MUTE), visibility: "hidden" },
+            { id: uIPlacementID(CONVERSATION_DELETE), visibility: "hidden" },
+          ],
+        },
+      ]);
+    });
+    await flush();
+
+    const liveLabels = toolbarButtons().map((b) => b.getAttribute("aria-label"));
+    expect(liveLabels.slice(0, 4)).toEqual([
+      "Git",
+      t("chat-chatview.review_changes"),
+      t("chat-chatview.pin"),
+      t("chat-chatview.copy_session_id"),
+    ]);
+
+    // Clicking pinned Git opens the real Git side panel.
+    act(() => toolbarButtonByLabel("Git")!.click());
+    expect(getPanel()).toMatchObject({ kind: "git", mid: "mac", sid: "s1" });
+
+    // More menu omits pinned Git / Review / Pin / Copy Session ID and hidden Mute / Delete.
+    await openMoreMenu();
+    const afterEditLabels = allMenuLabels(true);
+    expect(afterEditLabels).not.toContain("Git");
+    expect(afterEditLabels).not.toContain(t("chat-chatview.review_changes"));
+    expect(afterEditLabels).not.toContain(t("chat-chatview.pin"));
+    expect(afterEditLabels).not.toContain(t("chat-chatview.copy_session_id"));
+    expect(afterEditLabels).not.toContain(t("chat-chatview.mute"));
+    expect(afterEditLabels).not.toContain(t("chat-chatview.delete_chat"));
+
+    // 3. Phone Terminal placement: hiding omits the phone More menu entry while keeping the independent terminal switch;
+    // pinning places it in the toolbar without rendering a duplicate terminal button.
+    act(() => root.unmount());
+    root = createRoot(host);
+    media.phone = true;
+    media.headerWidth = 390;
+    const onView = vi.fn();
+    managed.value = makeSnapshot([
+      {
+        scope: uIPlacementScope("web:compact"),
+        region_id: REGION,
+        entries: [{ id: uIPlacementID(CONVERSATION_TERMINAL), visibility: "hidden" }],
+      },
+    ]);
+    act(() => {
+      root.render(
+        <Header
+          session={agentSession}
+          title={agentSession.title!}
+          machineName="Mac"
+          siblings={[]}
+          onInterrupt={() => {}}
+          view="chat"
+          onView={onView}
+        />,
+      );
+    });
+    await flush();
+    expect(toolbarButtons().filter((b) => b.getAttribute("aria-label") === t("lib-terminals.terminal"))).toHaveLength(1);
+    await openMoreMenu();
+    expect(allMenuLabels(true)).not.toContain(t("lib-terminals.terminal"));
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      managed.value = makeSnapshot([
+        {
+          scope: uIPlacementScope("web:compact"),
+          region_id: REGION,
+          entries: [{ id: uIPlacementID(CONVERSATION_TERMINAL), visibility: "pinned" }],
+        },
+      ]);
+    });
+    await flush();
+    const termButtons = toolbarButtons().filter((b) => b.getAttribute("aria-label") === t("lib-terminals.terminal"));
+    expect(termButtons).toHaveLength(1);
+    act(() => termButtons[0].click());
+    expect(onView).toHaveBeenCalledWith("term");
+  });
+
+  it("controls Assistant main chat context actions (compact, clear, new-main) in real time", async () => {
+    const mainSession: Session = { ...assistantSession, session_id: "c-main", title: "Persona" };
+    applyCompleteSessions([mainSession], [], {
+      assistant: { main: "c-main", machine_id: "hub", conversations: [mainSession] },
+      features: [COMPACT_FEATURE, CLEAR_MAIN_FEATURE, NEW_MAIN_FEATURE],
+    });
+    managed.value = makeSnapshot();
+
+    act(() => {
+      root.render(
+        <Header
+          session={mainSession}
+          title="Persona"
+          machineName="Hub"
+          siblings={[]}
+          assistant
+          main
+          onInterrupt={() => {}}
+        />,
+      );
+    });
+    await flush();
+
+    // Default state: compact, clear, new-main stay off the toolbar.
+    expect(toolbarButtonByLabel(t("assistant-assistantchat.compact"))).toBeUndefined();
+    expect(toolbarButtonByLabel(t("assistant-assistantchat.clear"))).toBeUndefined();
+    expect(toolbarButtonByLabel(t("assistant-assistantchat.new_main_ellipsis"))).toBeUndefined();
+
+    // Live edit: pin compact and new-main in custom order ahead of locate/new-chat, hide clear.
+    act(() => {
+      managed.value = makeSnapshot([
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: REGION,
+          order: [
+            uIPlacementID(CONVERSATION_NEW_MAIN),
+            uIPlacementID(CONVERSATION_COMPACT),
+            uIPlacementID(CONVERSATION_LOCATE_IN_SIDEBAR),
+            uIPlacementID(CONVERSATION_NEW_CHAT),
+          ],
+          entries: [
+            { id: uIPlacementID(CONVERSATION_NEW_MAIN), visibility: "pinned" },
+            { id: uIPlacementID(CONVERSATION_COMPACT), visibility: "pinned" },
+            { id: uIPlacementID(CONVERSATION_CLEAR), visibility: "hidden" },
+          ],
+        },
+      ]);
+    });
+    await flush();
+
+    const buttons = toolbarButtons()
+      .filter((b) => !b.hasAttribute("data-assistant-name-menu"))
+      .map((b) => b.getAttribute("aria-label"));
+    expect(buttons.slice(0, 2)).toEqual([
+      t("assistant-assistantchat.new_main_ellipsis"),
+      t("assistant-assistantchat.compact"),
+    ]);
+    expect(toolbarButtonByLabel(t("assistant-assistantchat.clear"))).toBeUndefined();
+
+    // Open main title menu: hidden clear and pinned new-main/compact are absent from the menu.
+    const titleMenuBtn = headerEl().querySelector<HTMLButtonElement>("[data-assistant-name-menu]")!;
+    act(() => titleMenuBtn.click());
+    await flush();
+    const menuLabels = allMenuLabels(false);
+    expect(menuLabels).not.toContain(t("assistant-assistantchat.clear"));
+    expect(menuLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
+  });
+
+  it("places move-direction and background-activity in More by default and supports promoting/hiding (#28869 Phase 8-2)", async () => {
+    const offered = [
+      { id: "core/conversation.move-direction" as const, menuKey: "move-to-direction", onSelect: () => {} },
+      { id: "core/conversation.background-activity" as const, menuKey: "background-activity", onSelect: () => {} },
+    ];
+    // 1. Unadopted default puts both in overflow (`more`).
+    const unadopted = resolveConversationHeaderPlacements(900, offered);
+    expect(unadopted.toolbar).toHaveLength(0);
+    expect(unadopted.overflow.map((a) => a.key)).toEqual([
+      "core/conversation.move-direction",
+      "core/conversation.background-activity",
+    ]);
+
+    // 2. Adopted layout promoting move-direction to pinned and hiding background-activity.
+    const bucket: UIPlacementBucket = {
+      scope: uIPlacementScope("global"),
+      region_id: REGION,
+      entries: [
+        { id: uIPlacementID("core/conversation.move-direction"), visibility: "more", binding: { hosts: ["web"] } },
+        { id: uIPlacementID("core/conversation.background-activity"), visibility: "more", binding: { hosts: ["web"] } },
+      ],
+    };
+    const projected = projectConversationHeaderPlacements(
+      {
+        owner: OWNER,
+        revision: uIPlacementRevision("rev-header-82"),
+        baseline: [bucket],
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: REGION,
+            entries: [
+              { id: uIPlacementID("core/conversation.move-direction"), visibility: "pinned" },
+              { id: uIPlacementID("core/conversation.background-activity"), visibility: "hidden" },
+            ],
+          },
+        ],
+      },
+      { digest: "digest-header-82", baseline: [bucket] },
+    );
+    const resolved = resolveConversationHeaderPlacements(900, offered, projected);
+    expect(resolved.toolbar.map((a) => a.key)).toEqual(["core/conversation.move-direction"]);
+    expect(resolved.overflow).toHaveLength(0);
+    expect(resolved.hiddenIds.has("core/conversation.background-activity")).toBe(true);
   });
 });

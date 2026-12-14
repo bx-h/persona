@@ -1324,16 +1324,17 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   reason; a file that is not listed fails, and so does a line whose file no longer does what it permits.
 - **Its layer.** Package `seam` carries the `rules_test.go` hook, so it exports no field or variable and takes no
   `any` ("Domain model", "Typed seams"). Its parent, package `kernel`, the feature-module host, declares no layer yet
-  (it is in `server/internal/archguard/testdata/domain_layers/undeclared.txt`): its `LoadOptions` fields, `New`'s
-  `logf func(string, ...any)` and the `modapi.Host.Logf` it implements would break those rules.
+  (it is in `server/internal/archguard/testdata/domain_layers/undeclared.txt`): `LoadedModule`'s exported fields
+  (`ID`, `Feature`), `New`'s `logf func(string, ...any)` and the `modapi.Host.Logf` it implements would break
+  those rules.
 
 ### Lists that stay package variables
 
 A wire list that is a plain variable in a contract package takes a domain's entries from an `init()` in that domain's
 file. The append comes after the literal, which stays first and unchanged:
 
-- **`assistantwire.Routes`**: `func init() { Routes = append(Routes, …) }` in `assistantwire/<domain>.go`. Seven files do
-  this today, among them `agents.go`, `board.go` and `urgent_call.go`. Package `assistant` reads the list after they
+- **`assistantwire.Routes`**: `func init() { Routes = append(Routes, …) }` in `assistantwire/<domain>.go`. Many domain
+  files do this, among them `agents.go`, `board.go` and `urgent_call.go`. Package `assistant` reads the list after they
   have run (`server/internal/assistant/hub.go`), and `TestRoutesAreTheWireOnes` keeps it equal to what the assistant
   serves.
 - **`proto.Features`**: `func init() { Features = append(Features, FeatureX) }` in `proto/features_<domain>.go`, beside
@@ -1433,8 +1434,9 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   embeds `platform.Base` and declares only what it needs of the *other parts* on top of it. The root's adapter for a
   component's `Host` (`knowledgeHost` in `knowledge_wire.go`) holds the `*Service` in a field `s` and as its
   `platform.Base`, and its other methods call `h.s`. It does not embed `*Service`, which would make the compiler write
-  it a wrapper for each of the Service's thousands of methods: about 13,700 symbols per adapter (#23973). Only
-  `closedTasksHost` (`tasks_close.go`) still embeds it, as part of the task cluster, which is left as it is (#19908).
+  it a wrapper for each of the Service's thousands of methods: about 13,700 symbols per adapter (#23973).
+  `borrowHost` (`conversations.go`), the `spaceborrow` host for a private space's one-time read-only borrow (#29609),
+  holds it in `s` too and forwards `Call` and `Lang`, which its `Host` declares rather than embedding `platform.Base`.
   The platform's testkit, `platform/platformtest`, is `MemStore` and `FakeBase` (with the calls, events, pushes and
   log lines it recorded), so a component's tests need no fake of the root package. The root keeps
   `type Store = platform.Store` in `aliases_platform.go`, whose alias list only shrinks: nothing new goes there, and a
@@ -1471,6 +1473,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   configuration, the launcher and purpose health books, the model picks, the execution channels) is the component's;
   the root reaches it through `s.models()` (`models_wire.go`, with its `Host`), which makes it for a `Service` a test
   builds as a literal too. It still registers its routes itself through `Host.Handle`, as they were before the move.
+  The start routes joined it later (#7891): the Agent presets a computer can start
+  (`GET /api/v1/assistant/worker-presets`, `server/internal/assistant/models/start_preset_routes.go`), and a
+  launcher's start options (`server/internal/assistant/models/session_start_options.go`); the root's `New` registers
+  both through `s.models()`. So did the Agent presets Agents read before they start one
+  (`server/internal/assistant/models/agent_presets.go`): `dispatch_read`'s overview and `a2a_sessions`' computers,
+  read through `MachinePresets`, and where an `a2a_send` launch's card says it goes. The root keeps the forwarders
+  `dispatch.go` calls and passes `a2a_sessions` its own check of which computers Agent-to-Agent may reach.
   The root's integration tests of these clusters stay in the root while they need the root's own code or state; the
   hooks they seed and read its state through, and the two rediscovery waits the root's `TestMain` shortens, are its
   `hooks.go`. The 147 tests of those clusters that need no root production code are internal tests of the component,
@@ -1497,7 +1506,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   The root's integration tests of the views stay in the root while they build a `Service`, reading the views' state
   through its `hooks.go`; the 19 tests that need no root code (the page events' budget, the page preview, the watch
   fixture's draws, the view replies' checks, the importance judge's payload, answers and evaluation, offline and live
-  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`.
+  under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`. The view
+  errors a conversation's next message tells (`server/internal/assistant/views/view_errors.go`) joined the component
+  later (`server/scripts/assistant_extract/viewerrors.map`): the root's `Context` reads and acks them through two
+  forwarders in `views_wire.go`, and the test of their scrubbing is the component's too.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
@@ -1513,8 +1525,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   to-dos, the readiness and the round overlap, and a run's facts (`routine_contributions.go`, the briefing's). The
   root's one device-call path (`callDevice`) stays there too; the component only waits out a task execution's
   compatibility refusals (`WaitTaskExecution`). The briefing (`briefing.go`, `briefing_waits.go`, `later.go`,
-  `today.go`), the north-star readout (`north_star.go`, now moved) and the health files (`health.go`, `health_tell.go`,
-  now moved, `workouts.go`) stay in the root for moves of their own: each is a cluster of its own that reads the
+  `today.go`), the north-star readout (`north_star.go`, now moved) and the health files (`health.go`; `health_tell.go`
+  and `workouts.go`, now moved) stay in the root for moves of their own: each is a cluster of its own that reads the
   schedule or answers its `Host`, and moving it with the schedule would widen the `Host` (`schedule.map` lists them with
   the numbers); the availability metrics, which name nothing of the schedule, moved next (below). The root's integration
   tests seed and read the schedule's state through its `hooks.go`; its tests that need no root production code are
@@ -1539,7 +1551,13 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   them go once those files can name the component, and with them the two comments there that still give the old paths
   (`supervise_background.go`, `supervise_review.go`). The root's integration tests of the metrics stay in the root
   while they build a `Service`, reading the waits through its `hooks.go`; the two tests that need no root production
-  code (the availability and the supervision read over a window of work events) are the component's own.
+  code (the availability and the supervision read over a window of work events) are the component's own. The weekly
+  setup block's tier line joined it later (`server/scripts/assistant_extract/setuptier.map`): the tier below the
+  background supervisor's model and the count of its settled and reopened acceptances
+  (`server/internal/assistant/availability/setup_suggest_tier.go`), read through the `Models()` its `Host` already
+  had. The root's `setup_suggest_tier.go` keeps the line's number (`setupTier`), which reads from the settings whether
+  the background supervisor is on, and the line's two thresholds under their old names, which `setup_suggest.go`
+  judges with; the tests of the tier ladder and the count are the component's.
 - **The outbound text checks** are the library `assistant/outboundtext`: the @mention parsing and validation of a
   `message_send` (the wire text, the owner's editable text and the bindings between them), the sanitizing of remote
   metadata and owner notes before a card shows them, and the message size limits, moved with the same codemod
@@ -1567,7 +1585,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `conversation_history.go` and `conversation_history_archive.go` moved with the codemod
   (`server/scripts/assistant_extract/durablehistory.map` has the replay command). Its book (the change counts, probes,
   retries, settled revisions, last looks and the stores in flight) is the component's; the root reaches it through
-  `s.durableHistory()` (`durablehistory_wire.go`), made on first use. The shared read marks (a source read, a logical
+  `s.durableHistory()` (`durablehistory_wire.go`), made on first use, and `New` binds its routes itself
+  (`s.durableHistory().Routes()`). The shared read marks (a source read, a logical
   conversation's physical source, a logical-only sweep, an inline view's read) and the page meta's channel are
   `histguard`'s, so both sides set and read the same context keys and the component imports no other component; the
   page meta itself stays in the root, since files of #19908's lane read its fields. What the component reads of the
@@ -1590,8 +1609,8 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   source, the hub's ring), so no root type is in its signatures; `BusHub.CallRing` stays in the wire file as a method
   of the root's hub client. The owner's "what counts as urgent" list in `persona_settings` stays in
   `urgent_call_rules.go`, because it is built from the settings tool's own types. The review meeting's call words the
-  calls share (its why, its review, how long it may last) moved into the component; `modules_weekly_review_call.go`
-  names them from there. The root's integration tests stay in the root while they ring through a `Service`, and run
+  calls share (its why, its review, how long it may last) moved into the component; the appointments adapter
+  uses them there. The root's integration tests stay in the root while they ring through a `Service`, and run
   the loop's due steps, start from the default settings and count the day's matters through `hooks.go`; the live
   judge's cases and checks (`urgentcall/testdata/judge/urgent_call.json`) and the owner-quote table, which need no
   root production code, are the component's own. No file of #19908's lane changed.
@@ -1645,11 +1664,12 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   component exports no function or constant only those tests use. The tests that need no root production code are
   the component's own.
 - **The logical history component** is `assistant/logicalhistory` (#7891): a logical conversation's history read
-  across its segments (its pages, single items and images, user-input index and handoff, each checked against a
-  switch that moved them) and the branches a rewind or an edit leaves (the snapshot taken before a rewind reaches the
-  node, the versions laid over `session.items`, an archived item a client still asks for, the feed cards a branch
-  hides, and the branch route), `logical_history.go` and `conversation_branches.go` moved with the codemod
-  (`server/scripts/assistant_extract/logicalhistory.map` has the replay command). Its book (the edit groups a send
+  across its segments (its pages, single items and images, user-input index, user-input previews, window of items
+  around a position and handoff, each checked against a switch that moved them) and the branches a rewind or an edit
+  leaves (the snapshot taken before a rewind reaches the node, the versions laid over `session.items`, an archived
+  item a client still asks for, the feed cards a branch hides, and the branch route), `logical_history.go` and
+  `conversation_branches.go` moved with the codemod (`server/scripts/assistant_extract/logicalhistory.map` has the
+  replay command; the navigation reads followed later, in their own entry below). Its book (the edit groups a send
   names for a while, and the branches kept in memory without a database) is the component's; the root reaches it
   through `s.logicalHistory()` (`logicalhistory_wire.go`), which makes it on first use in the `Service`'s own
   `branches` field, so the move adds no field. Its `Host` names no root type: the hub, the physical devices and the
@@ -1710,11 +1730,11 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   whether one is available or deleted, the deletion ledger read once per sweep, the machine, whether the store is
   durable) and for the read side of the lock a deletion takes, not for the settings or the store's to-dos. The root
   keeps what a deletion takes along besides the index (`finishDeletedConversation` in `conversation_delete.go`),
-  emptying the index from the command line (`search_reindex.go`, which reads `hub.json`), and the `searchKey` and
-  `searchTitleOf` that `supervise_owner_result.go` and `investigation_findings.go`, which #19908's lane owns, read
-  unchanged. The root's integration tests of the index stay in the root while they build a `Service`, and take its
-  fakes, sweeps, reads, cursors, retries and lock through `hooks.go`; the tests that need no root production code are
-  the component's own.
+  the command that empties the index (`SearchReindexCommand` in `owndb_wire.go`, which reads `hub.json`; the emptying
+  itself moved on to `assistant/owndb`), and the `searchKey` and `searchTitleOf` that `supervise_owner_result.go` and
+  `investigation_findings.go`, which #19908's lane owns, read unchanged. The root's integration tests of the index stay
+  in the root while they build a `Service`, and take its fakes, sweeps, reads, cursors, retries and lock through
+  `hooks.go`; the tests that need no root production code are the component's own.
 - **The readiness component** is `assistant/readiness` (#7891): the main conversation's readiness (its machine,
   Claude Code, the login, the model and the first message as steps, and the setup or chat-only mode they add up to),
   the "Try it" probe of the turn the next message would run, the evidence of a completed reply, the coded refusal of a
@@ -1888,6 +1908,16 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   `settings_tool.go` compile unchanged through one-line forwarders in the wire file. The root's integration tests run
   the passes through a whole `Service` and reach them through `hooks.go`; the tests that need no root production code
   are the component's, on a `platformtest.FakeBase`.
+- **The memory merge report** is `assistant/memorymerge` (#7891, #9440): every ten minutes the assistant's computer is
+  asked for its memory-merge runs, and a run the user has not been told about is written into `memory-merge.md` and
+  told in one push. `memory_merge.go` moved with the codemod (`server/scripts/assistant_extract/memorymerge.map` has
+  the replay command and the hand edits). It holds no state, so the `Service` gains no field: `memorymerge_wire.go`'s
+  `memoryMergeLoop`, which `service_run.go` calls, makes it on its `Host` over `platform.Base` and runs its loop. The
+  settings reach it as two values (the assistant's computer and its main conversation), and its push stays in the
+  wire file with its card source (`TellMerged`), so no root type is in its signatures. Its tests are the component's,
+  on a `platformtest.FakeBase`; the root keeps only the test of `TellMerged`'s held push
+  (`TestSuppressedCategoryZeroPushRecordedInNotificationsLog`), and `TestAllAssistantPushesTagCardSource` reads the
+  component's files too.
 - **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
   cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
   classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached
@@ -1932,10 +1962,11 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the fleet's locks: the review cards already published, kept while the book cannot be read
   (`sessionReviewInteractions`), and the listing of a card among the phone's asks with its waiter
   (`startListedReviewWaiter`, behind the `Host`'s `AwaitListed`). `supervise_autoreview.go`, `supervise_signals.go`,
-  `fleet_events.go`, `fleet_ix.go` and `tools.go` compile unchanged through one-line forwarders in the wire file, and
-  `service.go` changes only that field's line. archguard's start-path and terminal-close checks read the component as
-  they read the root. The root's integration tests run the review through a whole `Service` and reach the book's state
-  through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+  `fleet_events.go`, `fleet_ix.go` and `tools.go` compile unchanged through one-line forwarders in the wire file, as
+  does `service.go`'s call at a reviewer's turn end; `New` binds the component's routes itself
+  (`s.sessionReviewComp().Routes()`). archguard's start-path and terminal-close checks read the component as they read
+  the root. The root's integration tests run the review through a whole `Service` and reach the book's state through
+  `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
 - **The page routines** are `assistant/pageroutine` (#7891, #13020): a dashboard page's bound routine following its page
   (removing the page turns the routine off, restoring it turns it on again, deleting it for good deletes the routine,
   and a routine whose page is gone is deleted at start-up), the data grant a routine's run gets for its own page, the
@@ -1988,11 +2019,10 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   machine as a value rather than the settings, whether a training chat is still open in the Health space (the
   conversations and the schedule's directory check behind one answer), one send, a signed-in start, whether the
   Health space's start runs in Claude Code, and the watch's answer-only role. The failure push stays in the root
-  (`TellUnconfirmed`), with its card source, where `TestAllAssistantPushesTagCardSource` reads it. `service.go` calls
-  the routes through a one-line forwarder in the wire file, and the schedule's adapter asks the component for the
-  training chat. The Health module's adapter (`health_layer.go`, `health_deep.go`) stays in the root. The root's
-  integration tests run the delivery through a whole `Service` and reach it through `hooks.go`; the component's own
-  tests run on a `platformtest.FakeBase`.
+  (`TellUnconfirmed`), with its card source, where `TestAllAssistantPushesTagCardSource` reads it. `New` binds the
+  component's route itself (`s.healthTell().Routes()`), and the schedule's adapter asks the component for the training
+  chat. The Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run the delivery
+  through a whole `Service` and reach it through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
 - **The development update** is the leaf package `assistant/devupdate` (#7891): the loop with which a manager that runs
   on its own follows the build its node received (a development or a published one), waits until the manager may stop
   and stages that build's manager program, which the assistant's run (`main.go`) then cuts over to.
@@ -2010,10 +2040,11 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   own words (the reading extension's request, whether a request may write, and whether a session is hidden from the
   reader), so no root type is in its signatures. Whether a session is hidden is the session lists' own rule, which
   stays in the root behind the `Host`'s `HidesSession`: an assistant conversation by its categories, another session
-  by its space. `service.go` and `bus.go` compile unchanged through one-line forwarders in the wire file. The root's
-  integration tests (the extension trust's rule through a whole `Service`, and the bus's `entities.session_links`)
-  stay in the root and read the graph through its routes, so the component has no test hooks; the tests that need
-  only the store and the sessions are the component's, on a `platformtest.FakeBase`.
+  by its space. `New` binds the component's routes itself (`s.entityLinks().Routes()`), and `bus.go` compiles unchanged
+  through one-line forwarders in the wire file. The root's integration tests (the extension trust's rule through a whole
+  `Service`, and the bus's `entities.session_links`) stay in the root and read the graph through its routes, so the
+  component has no test hooks; the tests that need only the store and the sessions are the component's, on a
+  `platformtest.FakeBase`.
 - **The Task Workspace board's projection** is `assistant/task/workspace` (#7891; step 2 of the move plan on #19908):
   the To-dos board's status groups with goal folding, its direction groups, sidebar tree and counts, its project groups,
   a to-do's effective direction, and the projected-view predicates they share. `todo_board_projection.go` moved with the
@@ -2026,6 +2057,25 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   the board's pending decisions (`todo_board_contract.go`), the to-do book's index (`todo_read_neighborhood.go`), the
   view's mapping to the root's triage, the push attention gate and the module's port (`modules_task_workspace.go`). The
   root's board tests build the root's listed rows and stay in the root; the package's own tests run on fake rows.
+  Its read views joined it in the second part of step 2: a to-do's causal trace (the legacy `/trace` route) and journey
+  with the adaptive visual's route, and the merge train's queue view with its route. `todo_causal_trace.go` and
+  `todo_mergetrain_wiring.go` moved with the codemod (`server/scripts/assistant_extract/taskworkspace.map` has the
+  replay command, which runs after the commit that prepared the root's side, and the hand edits, so an open branch of
+  #19908 can replay the move). They are a `workspace.Component` on a `Host` over `platform.Base` and `platform.Routes`;
+  it holds no state, so the root makes it at each use through `taskWorkspaceOf(s)` (`taskworkspace_wire.go`) and the
+  `Service` gains no field. The views read a to-do as a `workspace.TraceTask` and the merge train's to-dos as
+  `workspace.MergeTrainTask` rows, which the root answers for a `Todo`, and the trace route answers
+  `assistantwire.TodoCausalTraceResponse`, so no root type is in the package's signatures. The root's side keeps what
+  reads the to-do book or its rows: the merge train's observation times on a to-do's stage and its entries from the
+  to-do's PR facts, the open to-dos with a PR and their PR exclusions, a to-do's places in the started plans' queues,
+  whether it waits on the owner and its one-hop neighbours. `todos.go`, `todo_view_routes.go` and
+  `modules_task_workspace_orchestration.go` compile unchanged through one-line forwarders in the wire file. The rest of
+  step 2's second part stays in the root for now: the topology writes and ops hold the to-do book's write lock and edit
+  `Todo` rows, the write conflicts read the plans and carry the supervise signal, the decision batches answer the asks
+  through acceptance's locked paths, the reorganize has an open pull request, and the module's governance and
+  orchestration ports are methods of the root's module port over all of these. The root's trace and merge train tests
+  run the views through a whole `Service` and stay in the root; the package's own run on a `platformtest.FakeBase` with
+  a fake `Host`.
 - **The execution gates' rules** are `assistant/task/gates` (#7891; step 3 of the move plan on #19908): the rules of the
   Core Task's gates that read no to-do, which are the blockers several to-dos wait on together, the normal form of a PR
   a blocker waits for, the `blocked_by_pr` URL list, which resolution of a to-do's blockers came last, and the
@@ -2074,6 +2124,501 @@ packages of their own (#22545); meanwhile the root package only shrinks.
   schedule's adapter asks the component for the internal callers. The root's integration tests run the gate through
   a whole `Service` (the tools, the schedule's live rounds, the tracks' caps, the notifications log) and reach one
   unexported step through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **The information tagging** is `assistant/infotag` (#7891): a conversation's information categories (its track's
+  floor and what was tagged since, which only the user takes away), the tagging of each turn after it ends and of a
+  text on its way out by the `info.tag` use, and the reads of those categories. `info_tag.go` moved with the codemod
+  (`server/scripts/assistant_extract/infotag.map` has the replay command and the hand edits). It holds no state of its
+  own: the kept answers with their failure book (`infotagcap`) and the turns waiting to be tagged (`infotagwait`) stay
+  the `Service`'s fields, which its `Host` hands over, so the `Service` gains no field and `service.go` is not edited.
+  The root makes it at each use through `infoTagOf(s)` (`infotag_wire.go`, with its `Host` over `platform.Base` and
+  `platform.SessionLookup`). The `Host` asks in its own words: the categories the manager knows with their version, a
+  conversation's track, a track's floor and its focus (two values of the registry's entry rather than the entry), the
+  models and the two books. The root keeps its own normalization of categories (`normalCategories`, which a dozen of
+  its files call, `start.go` and `track_kinds.go` among them) and the uses of what was tagged (`info_use.go`);
+  `service.go` and `memory_assemble_entry.go` compile unchanged through one-line forwarders, in the wire file and
+  `info_use.go`'s `infoTagTurnStart`. The root's integration tests run the tagging through a whole `Service` and reach
+  the turn's budget and a direct tagging through `hooks.go`; the failure text and the budget's default are the
+  component's own tests, on a `platformtest.FakeBase`.
+- **The next-message suggestion** is `assistant/suggestnext` (#7891): when a turn ends, the next step the agent's
+  final work report offers, or for an opted-in chat an app has open, one line the small model proposes; kept per
+  session until a new turn or a message takes it away, and shown on the session lists with the fill-only treatment of
+  a risky suggestion. `suggest_next.go` moved with the codemod (`server/scripts/assistant_extract/suggestnext.map`
+  has the replay command and the hand edits). The suggestions' book is the component's; the root reaches it through
+  `s.suggestNext()` (`suggestnext_wire.go`, with its `Host` over `platform.Base`), which makes it on first use in the
+  `Service` field that held the book, so the `Service` gains no field and `service.go` changes only that line. Its
+  `Host` asks in its own words: whether the switch is on (so `Settings` stays out of it), whether an app has the
+  session open, whether the turn failed, the last turn of a list, one item whole, and the reply's final work record;
+  the root's helpers behind them stay in their files, so nothing is copied. The risky words the work agents share
+  reach `Decorate` as a func value from the root. `fleet_sessions.go` and `service.go` compile unchanged through
+  one-line forwarders in the wire file. The root's integration tests run the suggestion through a whole `Service` and
+  reach it through `hooks.go`; the pure tests, and those of the book on a `platformtest.FakeBase`, are the component's.
+- **The supervision's routine digest policy** is `assistant/task/supervision` (#7891, #24025; the first part of step 5
+  of the move plan on #19908): the policy the saved settings make, the small model's fail-open verdict on whether a
+  notice can wait, the wake a to-do's P0 priority forces, and when the pending notices are due under the enabled digest.
+  `supervise_digest_policy.go` moved with the codemod (`server/scripts/assistant_extract/supervision.map` has the
+  replay command, which runs after the commit that prepared the root's side, and the hand edits, so an open branch of
+  #19908 can replay the move). It holds no state, so the root makes it at each use through `taskSupervisionOf(s)`
+  (`supervision_wire.go`, with its `Host` over `platform.Base`), and the `Service` gains no field. It reads a
+  supervision signal only as a `supervision.Notice`, which the root's `digestSignal` answers for a `superviseSignal`
+  (recording the policy's verdict on the signal itself), and its `Host` asks only for a to-do's title and priority and
+  the small model, so no root type is in its signatures. The policy in effect stays the root's record
+  (`supervisionDigestPolicy`), filled from `PolicyOf`'s values, so the component exports no record. The digest, its
+  gate, the signals, the dedup and the settings compile unchanged through one-line forwarders in the wire file. The rest
+  of step 5 stays in the root for now: the gate and the batch hold and release the supervise book's signals under its
+  lock, the signals declare `superviseSignal` and the supervise book that the root's other supervise, task and to-do
+  files use directly, the dedup and the queue reserve and requeue those signals in the relay book, the duplicate hints
+  read the to-do book and the plan, and the review delivery is held by `supervise_review.go`, which waits for #24898.
+  The root's integration tests run the policy through a whole `Service` and stay in the root; the component's own tests
+  run on a `platformtest.FakeBase` with fake notices.
+- **Smart Categories** are `assistant/todo/categories` (#7891, #21001; step 8 of the move plan on #19908, its first
+  PR): the manager's catalog of to-do categories, the rules that file a to-do after each committed change, the opt-in
+  model queue for a to-do no rule matched, and the owner's routes that read and save the catalog, correct a to-do's
+  category and learn a rule from the correction (`docs/assistant/todos.md` "Smart Categories"). `todo_categories.go`,
+  `todo_category_model.go` and `todo_category_routes.go` moved with the codemod
+  (`server/scripts/assistant_extract/todocategories.map` has the replay command, which runs only after the two commits
+  that taught the codemod a target under `assistant/todo`, which holds no Go package, and prepared the root's side; and
+  the hand edits, so an open branch of #19908 can replay the move). The category book is the component's; the root
+  reaches it through `s.todoCategories()` (`todocategories_wire.go`, with its `Host` over `platform.Base` and
+  `platform.Routes`), which makes it on first use in the `Service` field that held the book, so the `Service` gains no
+  field. Its `Host` asks in its own words, so no root type is in its signatures: a to-do as its rules read it
+  (`categories.Todo`, whether it is a concern and its signals) rather than the root's `Todo`, the to-do book loaded, the
+  models, and a change to tell the lists. The to-do's side stays in the wire file: the signals read from the to-do,
+  the Inbox item it came from and its repositories, and the categories the to-do lists and details show. The files of
+  #19908's lane compile unchanged through one-line forwarders in the wire file. The rest of step 8 stays in the root
+  for now: the Personal To-dos port (`modules_personal_todos.go`, `modules_personal_todo_delegate.go`,
+  `modules_personal_todo_handoff.go`) reads and writes the to-do book's rows under its locks, and the Reminders import
+  (`todo_imports.go`) keeps its batch lock and its storeless links in `todos.go`'s book. The root's integration tests
+  (`todo_categories_test.go`) run the categories through the to-do routes and the stores and reach the classifier and
+  the queue through `hooks.go`; the rule precedence test and the component's own tests, on a
+  `platformtest.FakeBase`, are the component's.
+- **manager.json's reader** is the leaf `assistant/ownconfig` (#7891): the sections of the manager's `manager.json`
+  that the hub's hello used to carry (whose assistant it is and where it runs, the Agents business's limits, the
+  knowledge base, the models, the hook timeout and the project review), read and checked, and laid over the hello
+  section by section. `ownconfig.go` moved with the codemod (`server/scripts/assistant_extract/ownconfig.map` has the
+  replay command and the hand edits), after the project review's section, its check and its reference pattern joined
+  it from `project_review.go`. It uses no `Service` member, so it has no `Host`, no wire adapter and no `Service`
+  field; it declares `application` because it reads the file and imports `commandgate` and `segmentrotate`. The bound
+  of `assistant.supervision_batch_minutes` stays the root's (`supervise_batch.go`) and is handed to `Read`, so it is
+  not copied. The root keeps its names in `managerjson_wire.go`: `readOwnConfig` and `readCommandGatePolicy` are
+  one-line forwarders and `ownConfig` is an alias of `ownconfig.Config`, so `main.go`, `service.go` and most callers
+  compile unchanged; `bus.go` and the root's tests call `Over` where they called `over`. `project_review.go`'s
+  `projectReviewConfig` is an alias of `ownconfig.ProjectReviewConfig`, and it checks its references with
+  `ownconfig.IsProjectReviewRef`, over the package's one pattern, which stays unexported so that no importer can swap
+  it. The pure tests are the package's own; those that go through `BusHub` or the `Service` stay in the root.
+- **The transcription for extensions** is `assistant/exttranscribe` (#7891): an extension granted the transcription
+  scope hands its own audio, a piece at a time, to the transcription the owner chose for meetings, on the
+  contribution's replay mode, and gets the sentences back (#8485, `docs/extensions/extensions.md` "Transcription for
+  extensions"); with it, the job dial that a meeting's passes (through the recording module's host) and dictation use
+  too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
+  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
+  the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
+  `trans` keep their names, their types being the root's aliases of the component's `Jobs` and `Transcribers`, so the
+  `Service` gains no field and `service.go` is not edited. The root makes it at each use through `s.extTranscribe()`
+  (`exttranscribe_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the jobs, the
+  contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
+  it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
+  decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go`, `recording_host.go` and the dictation
+  socket's `Host` (`sockets.go`) call it through one-line forwarders in the wire file; archguard's bus guard reads the
+  component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
+  the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
+  `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
+- **The workout uploads** are `assistant/workouts` (#7891): the phone's report of a finished workout
+  (`POST /api/v1/assistant/health/workouts`), its checks, the one-off report task in the Health space with the receipt
+  that keeps a retried or deleted report from coming back, a strength workout's window handed to the Health module
+  before the upload is acknowledged, and the strength report's prompt assembled again when the task runs.
+  `workouts.go` moved with the codemod (`server/scripts/assistant_extract/workouts.map` has the replay command and the
+  hand edits). It holds no state, so the `Service` gains no field: the root makes it at each use through
+  `s.workouts()` (`healthworkouts_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`; its name keeps
+  clear of the `workouts` prefix movedClusters holds out of the root). Its `Host` asks for the Health module's
+  strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write (`LockedSchedule`,
+  `SaveLocked`), rather than for the schedule component. `New` binds the component's route itself
+  (`s.workouts().Routes()`), and the schedule's adapter has the component keep a task's receipt and assemble its prompt.
+  The Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through
+  a whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
+  `platformtest.FakeBase`, are the component's.
+- **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
+  computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
+  of sealed fields the user approved on a card, prepared and then committed by the Agent's CLI
+  (`docs/assistant/assistant.md` "Password card"). `secret_run.go` and `secret_store.go` moved with the codemod
+  (`server/scripts/assistant_extract/secrets.map` has the replay command, which runs after the commit that prepared the
+  root's side, and the hand edits). Its one state is the approved writes: the `Service`'s `storeApprovals` keeps its
+  name, its type being the root's alias of the component's `Approvals`, which `New` is handed, so the `Service` gains
+  no field and `service.go` is not edited. The root makes it at each use through `s.secretCards()`
+  (`secrets_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the ask on the manager's
+  own secret or form card (the card's source stays tagged in the root, where `card_layers_test.go` reads it), the
+  device the hub vouched for on a hand-off card's claim (the claim stays in the root), the three card waits the root's
+  tests shorten, the machines, the sessions and the provider values. `secretRunCardWait` stays in the wire file, where
+  `owner_card_expiry.go` reads it, and so does `errSecretRunEnv`, which only `fleet_ix.go` and `fleet_routes.go` read.
+  `tools.go`, `fleet_tools.go`, `fleet_ix.go` and `fleet_routes.go` compile unchanged, `tools.go` and `fleet_tools.go`
+  through one-line forwarders in the wire file. The root's integration tests run the cards through a whole `Service`
+  (the fleet rig, the hand-off rig) and reach the outcome's shape, its statuses and the store's arguments through
+  `hooks.go`; the checks before the card, the card's summary, its endings and the approved writes kept across the
+  component's uses are the component's own tests, on a `platformtest.FakeBase`. What `agent_start`'s answer says of a
+  secret hand-off's variables once their values are read after its card (`handoff.go`: each failure's cause in words,
+  the others `not_handed`, the `granted` list) joined the component later (#30248), with its tests; the root's
+  `secret_handoff.go` keeps the card, the reading and the staging.
+- **The built-in manager's own database** is the leaf `assistant/owndb` (#7891): where the built-in manager runs (its
+  own database once its data moved there, else the hub's), the provisioning of that database (a second database in the
+  hub's Postgres server or a container of its own), the one move of its data with its free-space check, the share a
+  manager on the hub's database holds, and `drop-shared-tables`' drop of the stale copy (`docs/server/server.md` "The
+  default manager's own database"). `owndb.go`, `drop_shared.go`'s drop and the OS-split free-space check
+  (`freespace_unix.go`, `freespace_other.go`, with their build constraints) moved with the codemod
+  (`server/scripts/assistant_extract/owndb.map` has the replay command and the hand edits). It uses no `Service`
+  member, so it has no `Host`, no wire adapter and no `Service` field; it declares `application` because it reads the
+  environment and opens databases. `main.go` calls it itself. `assistant/owndb/search_reindex.go` followed later
+  (`server/scripts/assistant_extract/dbleaf.map`): where the built-in manager runs now, making nothing
+  (`BuiltinDatabaseNow`), and the emptying of a manager's chat search index for `search-reindex` (`ResetChatSearch`).
+  The root keeps `owndb_wire.go`, with what reads `hub.json` through `main.go`'s `readHubConfig` and
+  `internal/managercli` calls: `DropSharedCommand`, `SearchReindexCommand` and `BuiltinDatabaseURL`; and
+  `SearchReindex`, a one-line forwarder `internal/manager` calls (the package's name for it differs, since the root may
+  declare no name the package exports). The package's tests, the database ones included, are its own, on a fixture with
+  the parts of the root's database kit they use; the root's `owndb_test.go` keeps that kit, which its other tests share,
+  and the second database's name test, which reads `ownDatabaseName` through `hooks.go` because the legacy name it
+  checks is registered for that path only.
+- **The manager's deep-health report** is in the leaf `assistant/dbpools` (#7891), beside the connection pools that
+  package configures: `HealthDeep` answers `assistant.health_deep` (#18578, #18792) with the pools' telemetry, the aged
+  idle-in-tx transactions, the lock waits and a `SELECT 1` on the control pool. `assistant/dbpools/health_deep.go` and
+  its test moved with the codemod (`server/scripts/assistant_extract/dbleaf.map`). It takes the store and the extensions
+  as values and type-asserts them as before, so it has no `Host` and no `Service` field; `bus.go` calls it.
+- **The calls going on now** are `assistant/livecalls` (#7891, #21320): which of the owner's devices is on a call, the
+  conversation it talks in and since when (`docs/assistant/voice.md` "Calls going on now"), with the registry's routes
+  (the list, the voice extension's reports and ends, another device's end), the review meeting's call the urgent calls
+  register, and the sweep that tells the apps of a call no longer reported. `live_calls.go` moved with the codemod
+  (`server/scripts/assistant_extract/livecalls.map` has the replay command and the hand edits). Its one state is the
+  registry: the `Service`'s `calls` keeps its name, its type being the root's alias of the component's `Calls`, which
+  `New` is handed, so the `Service` gains no field. The root makes it at each use through `s.liveCallsOf()`
+  (`livecalls_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`). Beyond those, the `Host` asks only
+  for the apps' `live_calls` message, which the root's adapter builds and sends with the receiver `s`, where the hub's
+  `TestBroadcastTypes` reads it; a device's name is the hub's `devices.describe`, through `AppCall`. `New` binds the
+  component's routes itself (`s.liveCallsOf().Routes()`), and `urgentcall_wire.go` compiles unchanged through a one-line
+  forwarder in the wire file (`reviewCallLive`). The root's `TestLiveReviewCall` answers a review call through the
+  urgent calls' state route on a whole `Service` and reads the registry through `hooks.go`; the registry and the routes
+  are the component's own tests, on a `platformtest.FakeBase`.
+- **The saved places** are `assistant/savedplaces` (#7891, #1598): the places the user names (home, the office) with
+  their coordinates and reminder radius, kept in the manager's settings (`assistant.places`), the routes the app adds,
+  changes and deletes them with (`/api/v1/assistant/places`), and the `list_places` and `save_place` tools
+  (`docs/apple/phone-tools.md` "Saved places"). `places.go` moved with the codemod
+  (`server/scripts/assistant_extract/savedplaces.map` has the replay command and the hand edits). Its one state is the
+  book under which one change at a time reads, changes and writes the places: the `Service`'s `placeBook` keeps its
+  name, its type being the root's alias of the component's `Book`, which `New` is handed, so the `Service` gains no
+  field. The root makes it at each use through `s.savedPlaces()` (`savedplaces_wire.go`), and its `Host` is
+  `platform.Base` and `platform.Routes` and nothing else, so the adapter holds no `*Service`. `New` binds the
+  component's routes itself (`s.savedPlaces().Routes()`), and `tools.go` compiles unchanged through one-line forwarders
+  in the wire file. The root's integration tests run the tools through `tools.go`'s dispatch, and reach the bound on the
+  places and the book each use takes through `hooks.go`; the routes' tests, and the book each change holds, are the
+  component's own tests, on a `platformtest.FakeBase`.
+- **An existing Lark /agent conversation following its purpose's model** is `assistant/larkagentmodel` (#7891): before
+  each new input to such a conversation it applies the Lark /agent purpose's binding when the conversation's execution
+  stays the same, and otherwise queues one automatic first-turn switch onto the purpose's launcher in the conversation
+  switch book, behind which the input waits. `models_lark_agent_existing.go` moved with the codemod
+  (`server/scripts/assistant_extract/larkagentmodel.map` has the replay command, which runs after the commit that
+  prepared the root's side, and the hand edits). It holds no state, so the root makes it at each use through
+  `s.larkAgentModel()` (`larkagentmodel_wire.go`, with its `Host` over `platform.Base`) and the `Service` gains no
+  field. Its `Host` asks in narrow words: whether a conversation is a Lark /agent one and whether its origin is the
+  unified larkx channel's (two reads of the origin book under its lock, which stay in the wire file), the execution
+  identity the node resolves for a launcher and whether it prepares a segment (rather than the logical switch's
+  target), what a conversation runs on now and the agent a session row runs (`logical_switch.go`'s, not copied), and
+  the models, the switch book and the logical send's model step. `start.go` and `logical_calls.go` compile unchanged,
+  through one-line forwarders and a constant in the wire file. The root's tests of it send through a whole `Service`
+  (the model and conversation switch rigs), one of them queuing the switch through `hooks.go`; the component's own
+  tests hold its decisions to a `platformtest.FakeBase`.
+- **Logical history's navigation reads** (#7891): a logical conversation's user-input previews and its window of
+  items around a position, each read across the conversation's segments (`logical_navigation.go`), moved into
+  `assistant/logicalhistory` as `navigation.go` with the codemod (`server/scripts/assistant_extract/lognav.map` has
+  the replay command and the hand edits). The component's `Call` already took both methods but handed them back to the
+  root through its `Host`; it now answers them itself, so the `Host` loses those two methods and gains none: the reads
+  ask for a missing transcript and an unwritten segment through the answers it already had (`logical_devices.go`'s,
+  not copied). No wire file, `Service` field or forwarder comes with it. The root's `logical_navigation_test.go` reads
+  across segments through a whole `Service`; the component's own test holds the requests' refusals to a
+  `platformtest.FakeBase`.
+- **The BotMux Owner Union ID** is `assistant/botmuxowner` (#7891): the id the computers' botmux sends speak for when
+  botmux takes actor "owner" (Settings › Agents, `docs/integrations/engines.md` "botmux"), kept with the other Agents
+  display settings: its read and save, the hub-wide read for a manager that is not the default one, `node.configure`
+  on each new connection (the models' `NodeConnectCalls`, through their `Host`'s `BotmuxOwnerNodeCall`) and on each
+  change to every computer online, and `GET /api/v1/agents/botmux-owner-candidates`, the suggestions merged from the
+  computers' `bots.json`. `agents_botmux_owner.go` moved with the codemod
+  (`server/scripts/assistant_extract/botmuxowner.map` has the replay command and the hand edits), and the root keeps
+  no file for it. Its one state is the lock that serializes a change's pushes: the `Service` holds the component in
+  the field that held the lock, made on first use through `s.botmuxOwner()` (`agents_display.go`, with its `Host` over
+  `platform.Base` and `platform.Routes`: whether the assistant runs a fleet, whether a computer waits to be confirmed,
+  and the computers' list and node calls). The adapter reads the `Service`'s devices when it is called, never when the
+  component is made. The display settings' routes, `agentRoutes` and the models' `Host` name the component
+  themselves, with no forwarder left. The three `TestBotmuxOwner*` tests stay in the root, in
+  `agents_display_test.go`: they run the display settings' `PUT` and the models' new-connection calls on a whole
+  `Service`, and `scripts/ci/server.sh`'s `persona_without_lark` step runs the root's tests that match `Bot`; they
+  read the suggestions' type and wait through `hooks.go`. The suggestions' merge and the hand-over are the
+  component's own tests, on a `platformtest.FakeBase`.
+- **The question rail's read marks** are `assistant/questionreads` (#7891, #13021): `GET` and `POST
+  /api/v1/sessions/{mid}/{sid}/question-reads`, which answer and add the marks of a chat's answers the owner opened
+  (`docs/protocol/protocol.md` "Question reads"). The routes, their checks and the store's marks interface moved with
+  the codemod (`server/scripts/assistant_extract/questionreads.map` has the replay command and the hand edits). It
+  holds no state, so the root makes it at each use through `s.questionReads()` and the `Service` gains no field. The
+  root keeps `question_reads.go` for its side: the question cancel's error, declared there since #29912, which the
+  work card's and the fleet's question paths return; the accessor; the `Host` over `platform.Base` and
+  `platform.Routes` (beyond those, the id of the fleet's machine a path names, read when a route asks); and
+  `questionReadRoutes`, the one-line forwarder `New` calls. The root's `TestQuestionReadsRoutes` runs the routes on a
+  whole `Service` with the fleet's fake store and reads the bounds of one `POST` through `hooks.go`; the routes' own
+  test is the component's, on a `platformtest.FakeBase`.
+- **The missing reply recovery** is `assistant/missingreply` (#7891): when an Assistant conversation's turn settles
+  with no written answer to the owner's last message (only tool output, or a placeholder such as "No response
+  requested."), it asks the conversation once to answer again (`assistant/answer_again.md`) and, when that cannot be
+  done, leaves a notice in the conversation's feed; the owner's last vouched app input, kept per conversation under the
+  `assistant.reply_input/` settings, lets overlapping completions, a newer input and a replacement manager agree on
+  that one attempt, and lets a manager that comes up after a restart look again. `missing_reply.go` and
+  `missing_reply_input.go` moved with the codemod (`server/scripts/assistant_extract/missingreply.map` has the replay
+  command and the hand edits). It holds no state, so the root makes it at each use through `s.missingReply()` and the
+  `Service` gains no field; `relay_drain.go`'s `ownerTurnMax`, the bound on how old an input the recheck looks at, is
+  handed to `Recheck`. The root keeps `missing_reply.go` for its side: `firstReplySendID`, the ledger key of a first
+  message, which the record of the owner's sends uses (`secret_handoff.go`, `start.go`); the accessor; the `Host`
+  over `platform.Base` and `platform.SessionLookup` (beyond them, the settled-turn timer, the feed's once-only write,
+  the card that holds a turn, the history read, the relay queue's length, a message's params, and the one claim of the
+  in-memory record of the owner's sends it makes); and one-line forwarders for `spawned.go`, `start.go` and
+  `fleet_sessions.go`. `card_wake.go` calls `missingreply.Stopped` itself. The root's `missing_reply_test.go` runs the
+  recovery on a whole `Service` and runs one conversation's recheck through `hooks.go`; the exchange, the final reply's
+  check, the durable claim and a recovery left alone while a card holds the turn or the relay queue holds a message
+  are the component's own tests, on a `platformtest.FakeBase`.
+- **The dictation socket** is `assistant/dictationsocket` (#7891): `GET /api/v1/assistant/dictation`
+  (`assistantwire.DictationSocket`), the WebSocket an app streams its microphone over for dictation, on a live job of
+  the transcription contribution dictation uses, with its frames, the frame and audio limits, the stop's wait for the
+  job's last text and the two sessions at a time. `dictation_socket.go` moved with the codemod
+  (`server/scripts/assistant_extract/dictationsocket.map` has the replay command and the hand edits), and the root keeps
+  no file for it. Its one state is the sessions' counter: the `Service` holds the component in the field that held the
+  counter, made on first use through `s.dictationSocket()` and kept, so the limit holds across requests (`sockets.go`,
+  whose route table calls the component's `Serve`, with no forwarder left). Its `Host` embeds nothing: the reference of
+  the contribution dictation uses (not the choice beside it), a job dialled on it, and the meetings' glossary the job
+  starts with, so `Settings` stays out of it; the role is `requestrole.Full`. The root's dictation tests drive
+  `ServeSocket` on a whole `Service` with the root's fake contributions and shorten the stop's wait through `hooks.go`;
+  the codes, the role, the two sessions, a job's stream and the limits are the component's own tests, on a fake `Host`
+  whose jobs are fake contributions' sockets.
+- **The MCP wait reporter** is `assistant/mcpwaitreport` (#7891), a library beside `internal/mcpwait`: for an
+  `mcp.call` that asked for wait updates (`docs/protocol/protocol.md`), a reporter per live call sends its computer
+  `mcp.wait` events through the devices' `Notify`, the newest card still open over the call's remote execution, and
+  the registry of the live calls lets a nested `computer.elicit` join its call's reporter. `mcp_wait.go` moved with the
+  codemod (`server/scripts/assistant_extract/mcpwaitreport.map` has the replay command, which runs after the commit
+  that held the registry in a type of its own, and the hand edits). The registry is `Calls`, a zero-value type the
+  `Service` holds in the one field that replaced its lock and map, with no `Host`. The root keeps `mcp_wait.go` for
+  its side: the type assertion on `s.physicalDevices()` for `Notify` (only the physical devices have it, and
+  `TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices` reads the root), whose `Notify` it hands to
+  `Calls.Open`; `mcpWaitContext`, `mcpWaitElicitContext` and `endMCPWait`, the `Service` methods the `mcp.call` and
+  `computer.elicit` paths call; and `mcpWaitParams` and `pushMCPInteraction`, the package's `Params` and
+  `PushInteraction` under the names their callers use. The root's `mcp_wait_test.go` drives the calls through a whole
+  `Service` and reads the reporter through `hooks.go`; the reporter's own tests are the package's, on a fake `Notify`.
+- **The side chats** are `assistant/aside` (#7891): `POST /api/v1/assistant/conversations/{id}/aside`, which opens
+  a read-only side chat beside an assistant conversation (`docs/assistant/assistant.md` "Side chats"): it refuses
+  before anything is noted (no question, one too long, a conversation that cannot have one, a node that does not
+  announce side chats), notes the side's origin before the node copies the conversation, and sends the owner's
+  question as the copy's first message, or, when the node makes no copy, starts a new conversation told the record;
+  and `POST .../aside/promote`, which turns an idle side question into an ordinary conversation. `aside.go` and
+  `aside_promote.go` moved with the codemod (`server/scripts/assistant_extract/aside.map` has the replay command and
+  the hand edits), and the root keeps no file for them. The side chats' authority stays in the root's
+  `aside_policy.go` (the source a side acts for, its tools and its supervision), and so does the origin book's write
+  of a promotion (`promotedAsideOrigin`). Its one state is the tests' stand-in for the nodes' announcement: the
+  `Service` holds the component in the field that held it, made on first use through `s.asides()`
+  (`aside_policy.go`, with its `Host` over `platform.Base` and `platform.Routes`: the request's language, a side's
+  parent, the conversation's computer read with the settings at each call, whether it is a guest's, the background
+  supervisor or a meeting's room, the origin book's note and read and a promotion's write, the physical devices'
+  announcement, and a conversation's start). The root keeps `DeviceAssistantAside` as a forwarder for
+  `logical_calls.go`; `OriginAside` is `conversationhistory`'s, which `origins.go` forwards. The root's side chat
+  tests stay in the root: they open side chats on a whole `Service`, with its origin book, its tools and its relays,
+  through `hooks.go`; the routes, the refusals, a copy, a new conversation and the promotion are the component's own
+  tests, on a fake `Host`.
+- **The auth relay** is `assistant/authrelay` (#7891, `docs/operations/auth-relay.md`): before an authorization link
+  an Agent stopped at goes on a card, the extension whose `auth_relay` contribution names it is asked to complete it
+  with the account it is signed in with, once the link's source checks out (one of the user's own computers, a session
+  known there, and a command of that session's last turn that printed the link as it is). `agents_auth_relay.go`
+  moved with the codemod (`server/scripts/assistant_extract/authrelay.map` has the replay command and the hand edits),
+  and the root keeps no file for it. It holds no state, so the root makes it at each use through `s.authRelay()` and
+  the `Service` gains no field; the accessor and the `Host` adapter are in `agents_work.go`, beside the triage's texts
+  and its turn rule. Its `Host` is `platform.Base` and methods for the extensions as its `Relayer` (the adapter
+  makes the type assertion on the `Service`'s extensions, so no root type is in the `Host`), the manager's devices
+  (nil without a fleet, when the relay asks the `Base`'s `Device`), a send to a session, a work event, and the
+  triage's rule for a session still on the turn that ended (`agents_work.go`'s, not copied). `agents_work_act.go`
+  calls the component's `Relay` itself, with no forwarder left. The root's `agents_auth_relay_test.go` triages a
+  stopped turn on a whole `Service` and reads a member hub's computer's kind through `hooks.go`, and
+  `TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices` reads the package too; the printed link's check, the
+  link's source, what the card says and the notice are the component's own tests, on a `platformtest.FakeBase`.
+- **Built-in GitLab** is `assistant/gitlabhost` (#7891, `docs/assistant/managers.md`): the code host that reads a
+  task's merge request on gitlab.com and on the self-hosted instances `manager.json` names, with that instance's
+  `token_file`, and the reader of `manager.json`'s repository sections, which the root's repository check uses too.
+  `code_host_gitlab.go` moved with the codemod (`server/scripts/assistant_extract/gitlabhost.map` has the replay
+  command, which runs after the commit that took the `Service` out of the file, and the hand edits), and the root
+  keeps no file for it. It is a leaf of functions with no `Host`, no component and no `Service` field: `codeHostFor`
+  (`code_host.go`) calls `gitlabhost.For` with `manager.json`'s path and a func that reads the `Service`'s test reader
+  `gitlabReview` when a review runs, and `checkRepository` (`repositories.go`) calls `RepositoryChecker` with that
+  path; the records `manager.json` is read into stay unexported. The root keeps `errGitLabTokenUnreadable` in
+  `code_host.go`, a forwarder of `ErrTokenUnreadable` for `pr_followup.go` and `supervise_review_delivery.go`. The
+  root's `code_host_gitlab_test.go` drives the review gate and the status sweep on a whole `Service`; reading the
+  configuration, choosing the host, reading the token and asking for the reader at each review, and the refusals are
+  the package's own tests.
+- **The tool node bounds** are `assistant/toolnodewait` (#7891), a library with no `Host`: a model's tool call comes
+  with no deadline, so the node calls it makes are bounded per method (an agent's transcript read, a send, an
+  interrupt, a close, an archive, a rename) unless the tool's own code chose a deadline, and a call that ran out of
+  its bound ends in an error that names the computer, the wait, when its node last reported and what that leaves (a
+  transcript not read, or a change not known to be done), which unwraps to the call's own error.
+  `tool_node_wait.go` moved with the codemod (`server/scripts/assistant_extract/toolnodewait.map` has the replay
+  command, which runs after the commit that gave the bound and the error their inputs as arguments, and the hand
+  edits). The root keeps `tool_node_wait.go` for the `Service`'s side: `toolNodeContext` and `nodeSilent`, which
+  `service.go`'s `call` calls, hand the package the tests' own waits (the field `toolNodeWait`), the computer's name
+  and the time since its node's last resource sample; `errNodeSilent` and `nodeSilentError` are the package's
+  `ErrNodeSilent` and `SilentError` under the names `service.go` and `tools.go` read. `logical_authority.go` marks a
+  tool call with the package's `AsToolCall` itself. The root's tests of a silent node stay in the root (they run tool
+  calls on a whole `Service` through a hub whose node never answers, and read the devices' resource samples); the
+  bound, the tests' waits and the error's text are the package's own tests.
+- **The inline agent wait** is `assistant/agentwait` (#7891, #10224), a library with no `Host`: when `agent_send`,
+  `agent_start` or `task_plan` is asked to wait for a dispatched input's reply (`wait_seconds`), `Wait` reads the
+  agent's session, its recent exchanges and the pending questions through `platform.Base` until the reply to this
+  exact input, a question it raised, a failed dispatch, an agent it cannot read or the deadline settles the outcome it
+  appends to the receipt. The package already held the rules the loop applies (which exchange is this input's reply,
+  which question it raised, when the transcript is due to be read again). `agent_wait.go` moved with the codemod
+  (`server/scripts/assistant_extract/agentwait.map` has the replay command, which runs after the commit that took the
+  `Service` out of it, and the hand edits), and the root keeps no file for it. The root's side is in
+  `agent_send_wake.go`: `waitAgentReply` and `waitAgentReplyWithOutcome`, which `tools.go` and `tasks_plan.go` call,
+  hand `Wait` the `Service` as its `platform.Base`, the poll interval `agentWaitPoll` the root's tests shorten, and
+  `tools.go`'s `questionSummary` for a question's summary; `fixedWaitTarget` and the alias `agentWaitResult` keep their
+  names for `tools.go` and the root's tests. The root's agent wait tests stay in the root: they dispatch and wait
+  through a whole `Service` and its tools. Each way a wait ends, the calls it makes, its poll interval and when it reads
+  the transcript again are the package's own tests, on a `platformtest.FakeBase`.
+- **The usage-limit waits** are `assistant/limitwait` (#31033), application code with no `Host`: it completes what a
+  session list says of a subscription's usage limit (`DecorateLimit`), says when the limit resets, whether the
+  session waits it out or is taken up after it and when the manager continues its work, and reads the
+  provider-advertised recovery time a failed scheduled run may wait for. `usage_limit.go` moved whole, its function
+  bodies unchanged; the root reads the names it calls through aliases under their old names in `fleet.go`, so no
+  caller changed. It cannot join `usagelimit`, which `models` imports.
+- **The Integrations v2 settings compatibility** is `assistant/integrationscompat` (#31033): the value older clients
+  read, the refusal of a write that turns it off or expected another value, and the expected revision an older
+  channel editor leaves out. `integrations_compat.go` moved whole; `profile.go`, `profile_write.go` and
+  `channels_routes.go` call the package. The routes' test `integrations_compat_test.go` stays in the root: it drives
+  the profile and channel routes on a whole `Service`.
+- **The attachments** are `assistant/attachments` (#7891, #2437, `docs/assistant/unified-entry.md` "Attachments"): which
+  paths on the assistant's computer an agent may be handed as the user's attachments (the conversation's pictures, the
+  node's uploads, or a path a message of the user's carries), the paths a text names that count too, and the hand-off:
+  the same paths on the same computer, copies read with `file.chunk` and uploaded into the agent's `uploads/terminal` on
+  another one, with the text naming the copies. `attachments.go` moved with the codemod
+  (`server/scripts/assistant_extract/attachments.map` has the replay command and the hand edits), and the root keeps no
+  file for it. It holds no state, so the root makes it at each use through `s.attachments()` and the `Service` gains no
+  field; the accessor, the `Host` adapter and the forwarders are in `file_transfer.go`, the root side of the files moved
+  between the user's computers. Its `Host` is `platform.Base` and methods for a computer's home and data directory (not
+  the root's `fleetMachine`), whether two ids name one computer, and an upload into a node's directory. The forwarders
+  (`cleanAttachments`, `checkAttachments`, `mentionedAttachments`, `handAttachments` with the root's
+  `handedAttachments`, `withAttachments`, `readAttachment`, `sanitizeAttachmentName`) keep `tools.go`, the task
+  cluster's files and `visual_evidence.go` unchanged. The root's `attachments_*test.go` hand attachments through a whole
+  `Service`, and one of them reads the most an attachment may weigh through `hooks.go`. The path rules, the computer
+  and messages the rules read, and the hand-off are the component's own tests, on a `platformtest.FakeBase`.
+- **The computers' repository adapters** are `assistant/nodeadapters` (#7891), application code with no `Host`: the
+  cache of the adapters each computer declares (its node's `repo.adapter.inventory`, kept for that node connection and
+  30 seconds, without an adapter id the node lists twice or an invalid registration), the node adapter providers it
+  lists (a computer gone offline keeps its registration only to say why its provider is off), and the routing of an
+  adapter call to an online computer that declares the adapter, the operation and every host, the tool caller's
+  computer first and the task's next. The part that moved went with the codemod
+  (`server/scripts/assistant_extract/nodeadapters.map` has the replay command, which runs after the commit that took
+  the `Service` out of it, and the hand edits). The root keeps `node_repo_adapters.go` for the `Service`'s side: the
+  field type `nodeRepoInventoryCache`, an alias of the package's `Cache`, so `service.go` and the `Service`'s fields
+  are unchanged; the struct `nodeRepositoryAdapters` that `repository_providers.go` and the task links hand
+  `repository.Registry` by value, with its short forwarders, because `todo_repository_providers.go` sets its
+  `cachedOnly` and calls its `connections` and `missingInventory`; and `withTaskRepoMachine`, whose context key
+  `CallAdapter` reads, with the tool caller's computer, to hand the package. The package reads only the
+  `ports.Devices` methods (the root hands it the physical devices) and asserts no capability on them;
+  `TestOptionalDeviceCapabilitiesAreAskedOfThePhysicalDevices` reads the package too. The root's
+  `node_repo_adapters_test.go` drives the providers listing, the preview, the save and a task's links through a whole
+  `Service`, and makes an inventory expire through `hooks.go`; the duplicate ids, a connection that ended while its
+  node answered, the TTL, one inventory call per connection at a time, the offline registrations and the order a call
+  tries the computers in are the package's own tests, on a fake `ports.Devices`.
+- **The skill import** is `assistant/skillimport` (#7891, `docs/operations/hub-update.md` "Web skill ZIP
+  installation"): a skill ZIP the web app uploads (`POST /api/v1/skills/import`) or the assistant's MCP tool
+  `skill_import` names is previewed, installed, cancelled, undone or looked up on the assistant's computer through
+  the node's `skills.import`, in the assistant's own directory there, which the manager derives; from the tool, an
+  install or an undo waits for the user's approval on a card first. `skills_import.go` and `skill_import_tool.go`
+  moved with the codemod (`server/scripts/assistant_extract/skillimport.map` has the replay command and the hand
+  edits). It holds no state, so the root makes it at each use through `s.skillImport()` and the `Service` gains no
+  field; the accessor, the `Host` adapter and the two forwarders `service.go` and `tools.go` call are in
+  `skillimport_wire.go`, and the route stays registered there. Its `Host` is `platform.Base` and methods for a card,
+  the assistant's computer (the one the settings name, and the error when there is none), its directory there and its
+  path from the home, the manager's id, and the settings' change lock (the adapter hands out the lock, so no root type
+  is in the `Host`). The root's skill import tests stay in the root: they run the import through a whole `Service`,
+  with its settings, its tools and its cards, and the tool's tests build its arguments and read its answer through
+  `hooks.go`.
+  The arguments, the node's errors and their statuses, the route's target and refusals, and the tool's card and
+  errors are the component's own tests, on a `platformtest.FakeBase`.
+- **Quick capture** is `assistant/captures` (#7891, #13502, `docs/assistant/health.md` "Quick capture"): taking a
+  capture in and the list (`POST` and `GET /api/v1/assistant/captures`), the loop that sorts each capture into a track
+  that takes captures and tags its information categories in one model call, files the ones it is sure of into that
+  track's `inbox/` on the assistant's computer and pushes that it did, and the briefing's quick-capture lines.
+  `captures.go` and `capture_brief.go` moved whole and `capture_sort.go`'s body with them, with the codemod
+  (`server/scripts/assistant_extract/captures.map` has the replay command and the hand edits). The root keeps
+  `capture_sort.go` for its side: the `Service`'s `captures` field, the loop's wake, whose type is now an alias of the
+  package's `Work`, so the `Service` gains no field; `s.quickCaptures()`, which makes the component on each use from
+  that wake and the `Host` adapter; the forwarders `service.go` and `service_run.go` call; and `trackRow`, a registered
+  track as the component reads it. Its `Host` names the six methods of `platform.Base` it uses rather than embedding
+  the base, embeds `platform.Routes`, and asks in its own words: the models, the settings' machine, the tracks (as its
+  `Track` interface, not the root's `trackEntry`), the categories, the full-access check, whether a node writes into a
+  track's `inbox/` (the root keeps the capability check) and the push (the root keeps its card source). The root's
+  quick capture tests run it through a whole `Service` and reach a round and its limits through `hooks.go`, as the
+  storage checks test reaches the kinds and statuses; the prompt's golden stays in the root, and the sorting call is
+  the component's own test.
+- **The attention mode** is `assistant/attentionmode` (#7891, #13503, `docs/server/server.md` "Attention modes"): the
+  mode the user sets for a while (fragment, immersive, quiet) under the `assistant.attention` setting, its cache, its
+  end by itself (stored as normal again by the system), the mode in force that the hub reads in the profile, whether
+  immersive mode lets a task's question wait, and `GET` and `PUT /api/v1/assistant/attention`. `attention.go`'s body
+  moved with the codemod (`server/scripts/assistant_extract/attentionmode.map` has the replay command and the hand
+  edits). Its state is the `Service`'s `attention` field, whose type `attentionClock` is an alias of the component's
+  `Clock`, so the `Service` gains no field: the root makes the component at each use on that field through
+  `s.attentionMode()`, and every use reads one cache. The root keeps `attention.go` for its side: the alias, the
+  accessor, the `Host` adapter, and one-line forwarders that keep `agent_control.go`, `profile.go`, `push_quiet.go`,
+  `notifygate_wire.go`, `service.go` and `service_run.go` unchanged; `attentionDefersQuestion` reads the task's origin
+  and supervising conversation from the `Todo` and hands the component those two. Its `Host` embeds `platform.Routes`
+  and names the store, the log, the profile's report, a conversation's space, the assistant's machine and whether a
+  track is known, so `Settings` stays out of it. The root's attention tests run the routes, the profile and
+  `phone_notify` on a whole `Service` and set the mode's clock, store a mode, read the stored one and run one turn of
+  the loop through `hooks.go`; the validation, the focus, the cache, the routes, the end and the loop are the
+  component's own tests, on a fake `Host`.
+- **The machine handoff** is `assistant/machinehandoff` (#7891): `POST /api/v1/assistant/machine-handoffs`
+  (`assistantwire.MachineHandoffRequest`) checks a request to move the owner's agents to another computer and saves it
+  as a feed item of the main conversation, and its loop moves each agent with the owner's to-do handoff, keeping the
+  item's summary up to date until every agent has moved, failed or is unconfirmed. `machine_handoff.go` moved with the
+  codemod (`server/scripts/assistant_extract/machinehandoff.map` has the replay command, which runs after the commit
+  that put the job's root reads behind methods of their own, and the hand edits). It holds no state, so the root makes
+  it at each use through `s.machineHandoff()` and the `Service` gains no field; the loop's wake channel stays the
+  `Service`'s, reached through `Host.Wake`. The root's `machinehandoff_wire.go` has the accessor, the `Host` adapter,
+  the forwarders `machineHandoffRoutes` and `machineHandoffsLoop` (which keep `service.go` and `service_run.go`
+  unchanged), the alias `machineHandoffStore` for `profile.go`, and what stays in the root: the to-do an agent works on
+  (`machineHandoffOwnsAgent`, which `todo_continuation.go` calls too) and the main conversation's reservation under
+  the main book's lock (`handoffMain`, the name archguard's start paths opt out). Its `Host` embeds nothing: it names
+  the `platform.Base` methods it uses rather than the whole base, the routes, a session row, the main conversation's
+  feed, and the to-do handoff's run and record. The root's machine handoff tests move agents through a whole
+  `Service` and reach the component through `hooks.go`; the request's checks, the route, the job, the loop's passes
+  and a handoff's outcome are the component's own tests, on a `platformtest.FakeBase`.
+- **The native archive** is `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`): an archive or
+  restore the user makes in Persona is asked of the tool that owns the session too (`session.archive` /
+  `session.unarchive` on its node), what the tool answered is kept per session under the `sessions.archived.native`
+  setting, a pending one is tried again with a backoff when its computer's session list comes in, a refusal is asked
+  again when the node lists new evidence about the session, and a restore Persona makes by itself on new activity is
+  followed, unless the archive was Persona's alone. `agent_archive_native.go`'s body moved with the codemod
+  (`server/scripts/assistant_extract/nativearchive.map` has the replay command and the hand edits). Its state is the
+  `Service`'s `agentNative` field, whose type `agentNativeBook` is an alias of the component's `Book`, so the `Service`
+  gains no field: the root makes the component at each use on that field through `s.nativeArchives()`. The root keeps
+  `agent_archive_native.go` for its side: the alias, the node's methods and the states under their old names, the
+  accessor, the `Host` adapter, and one-line forwarders that keep `agent_archives.go`, `agent_archive_close.go`,
+  `agent_archive_idle.go`, `agent_archive_tools.go` and `service.go` unchanged. Its `Host` names the store, the log,
+  the node call, the node's own listing of a session (the root reads the physical devices), the read receipt, and
+  Persona's own archive records, which the adapter hands over as one loaded snapshot per session list, so no root
+  type is in the `Host`. The root's native archive tests run it through a whole `Service` and reach the records' key,
+  the records' read after a restart, a book read with one pending archive and one call of the worker through
+  `hooks.go`; the backoff, a refusal's clearing, the answers of the tool, a wish made during a call, the wait for the
+  answer and the follow of Persona's own restore are the component's own tests, on a fake `Host`.
+- **The extension memory read** is `assistant/memoryread` (#7891, `docs/extensions/extensions.md` "Assistant memory"):
+  what an extension granted `assistant.memory.read` reads of the assistant's memory (`assistant.memory`), the memory
+  files of every space it may be shown, the main track's first, without the index, with their frontmatter read and,
+  when asked, their text within the bounds `assistantwire` sets. The read moved with the codemod
+  (`server/scripts/assistant_extract/memoryread.map` has the replay command, which runs after the commit that put the
+  read in a file of its own, and the hand edits). It is a library: it holds no domain concept, and its effects, the
+  memory call and the log, are its `Host`'s. It holds no state, so the root makes it at each use through
+  `s.memoryRead()` and the `Service` gains no field. The root keeps the file's name, `memory_rpc.go`, for its side: the
+  accessor, the `Host` adapter, the forwarder `extensionMemory` (which keeps `conversations_rpc.go` unchanged), and what
+  stays in the root: the spaces an extension may be shown (`memorySpaces`), the codes of a failed memory call
+  (`memoryCallError`) and `errMemoryMachineOffline`, which `profile.go` returns. Its `Host` embeds nothing: the spaces,
+  whether the reading extension is shown a space, one memory call, the codes of its failures and the log. The root's
+  extension memory tests run `assistant.memory` through a whole `Service`; the spaces read, a track's failure, the
+  main track's, the frontmatter and the bounds are the component's own tests, on a fake `Host`.
 
 - **The ratchet**: `TestAssistantRootOnlyShrinks` (`server/internal/archguard/assistant_root_test.go`) counts the root
   package from its source, every file whatever its build constraints, against

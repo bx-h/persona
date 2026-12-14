@@ -188,6 +188,10 @@ export interface Todo {
   /** The to-do whose request this one is a piece of, and the pieces it waits for (docs/assistant/todos.md "Requests in
    *  pieces"); unset for a to-do that is no piece and from hubs without them. */
   part_of?: string;
+  /** #31238: another open task already carrying this task's remaining work; the hub records it via task_review. */
+  covered_by?: string;
+  /** Server-resolved title of the covered_by target, when the projection resolves it. */
+  covered_by_title?: string;
   /** Server-resolved parent title, also available when the parent is outside the list window. */
   parent_title?: string;
   /** The direction (leader conversation) this to-do is grouped under (#14704); unset for none. */
@@ -266,6 +270,12 @@ export interface Todo {
   ask?: TodoAsk;
   /** Current task-review decision, including a receipt-scoped dismissal; absent on older hubs. */
   decision_review?: { review_at: string; dismissal_id?: string };
+  /** Observation-only lifecycle projection from the same LifecycleRows source as the Overview digest. Read
+   *  model only: these clocks/state never close a to-do; absent on older hubs or stores without the projection. */
+  lifecycle_state?: string;
+  review_at?: string | null;
+  expires_at?: string | null;
+  last_reviewed_at?: string | null;
   decision_later?: TodoDecisionLater;
   /** Nobody is working on it (#3618, docs/assistant/todos.md "Nobody is working on this"): every agent of this open
    *  to-do is gone and nothing brings one back. `reason`: `error` (closed after a model error), `offline` (its computer
@@ -346,7 +356,15 @@ export interface TodoAsk extends TodoDecisionAsk {
   questions?: Question[];
   /** Sanitized visual evidence supplied with a needs_user decision. */
   visual_evidence?: {
-    screenshots?: { label?: string; caption?: string; img_key?: string; preview_url?: string; image_url?: string }[];
+    screenshots?: {
+      label?: string;
+      caption?: string;
+      img_key?: string;
+      preview_url?: string;
+      image_url?: string;
+      /** The server deterministically rejected this image (outside roots, unreadable, too large, wrong type). */
+      unavailable?: boolean;
+    }[];
   };
 }
 

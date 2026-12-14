@@ -90,7 +90,7 @@ func (s *Service) inTurnBlock(ctx context.Context, session string, includeConv b
 			once := relayMsgID(session, m)
 			// Claim by stable id; dropQueued yields to a drain already in progress so end-of-turn delivery wins.
 			if s.dropQueued(session, func(q relayMsg) bool {
-				return q.Tool == "conversation_send" && relayMsgID(session, q) == once
+				return q.Tool == "conversation_send" && q.TriedAt.IsZero() && relayMsgID(session, q) == once
 			}) > 0 {
 				s.relayDelivered(ctx, session, m)
 				s.publish(ctx)
@@ -293,13 +293,16 @@ func (s *Service) a2aClaimInTurnWithDelivery(ctx context.Context, st a2aStore, i
 	return false, errA2AConflict
 }
 
+func (e a2aEvent) supersededBy(later a2aEvent) bool {
+	return e.Kind != "message" && relaypriority.A2ATerminal(later.State) ||
+		e.Kind == "status" && (later.Kind == "message" && e.State == a2aInput ||
+			(later.State == a2aInput || later.Kind == "message") && (e.State == a2aAuth || e.State == a2aWorking))
+}
+
 func a2aReportSuperseded(t *a2aTask, idx int) bool {
 	e := t.Events[idx]
 	for _, later := range t.Events[idx+1:] {
-		if relaypriority.A2ATerminal(later.State) {
-			return true
-		}
-		if e.State == a2aInput && later.Kind == "message" {
+		if e.supersededBy(later) {
 			return true
 		}
 	}

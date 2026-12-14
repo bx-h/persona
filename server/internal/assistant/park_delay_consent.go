@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/parkconsent"
+	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -16,7 +18,6 @@ import (
 // Internal-delay date parks (#24561): a date is not evidence that someone else must act. When the supervisor says
 // that its own or its Agent's next step can wait, the hub asks the owner before suppressing supervision. This is
 // deliberately narrow: explicit next_actor=internal, or an unconditional statement that the work can continue now.
-// A genuine external date window needs no URL and keeps parking exactly as before.
 
 const (
 	nextActorInternal = "internal"
@@ -42,10 +43,12 @@ type parkDelayState struct {
 
 const parkDelayCheck = "park_delay_consent"
 
-// parkEvidenceHasExternalObject reports whether the date names an observable external window/object. A date does
-// not require a URL, so Target alone is enough; its absence is what makes a delay evidently internal.
+// parkEvidenceHasExternalObject reports whether an already structurally validated park names something observable
+// beyond its own target and clock. Date waits need a source event/window; the other kinds have their own required
+// contact, URL/deploy or watch binding checked by readParkEvidence.
 func parkEvidenceHasExternalObject(e *ParkEvidence) bool {
-	return e != nil && (strings.TrimSpace(e.Target) != "" || strings.TrimSpace(e.URL) != "" || e.Deploy != nil || e.Watch != nil)
+	bound := e != nil && (e.Deploy != nil || e.Watch != nil || e.Contact != nil || e.InteractionID != "" || e.PREvent != "" || e.Reply != nil || e.WakeOn != nil)
+	return e != nil && parkwatch.ExternalObject(e.Kind, e.URL, bound)
 }
 
 // prepareInternalDateEvidence fills only the fields an internal-delay consent needs before ordinary validation.
@@ -61,8 +64,8 @@ func prepareInternalDateEvidence(reason, waitingOn string, input *ParkEvidence) 
 	if input != nil {
 		actor = strings.TrimSpace(input.NextActor)
 	}
-	if parkEvidenceHasExternalObject(input) && strings.EqualFold(actor, nextActorExternal) && !parkconsent.UnconditionalInternalDelay(reason) {
-		return input // a complete explicitly external date wait keeps the unchanged strict evidence contract
+	if input != nil && strings.EqualFold(actor, nextActorExternal) && !parkconsent.UnconditionalInternalDelay(reason) {
+		return input // Explicit external waits still pass the observable-object admission check.
 	}
 	e := input
 	if e == nil {
@@ -76,19 +79,12 @@ func prepareInternalDateEvidence(reason, waitingOn string, input *ParkEvidence) 
 		e.Target = "the supervisor's own next step"
 	}
 	if strings.TrimSpace(e.Wake) == "" {
-		e.Wake = "The owner decides whether to postpone; after consent, the recorded time arrives"
+		e.Wake = parkconsent.ConsentWake
 	}
 	return e
 }
 
 var errParkDelayNotPending = errors.New("this postponement consent is no longer waiting")
-
-func internalDelayReason(e *ParkEvidence, reason string) bool {
-	if e != nil && strings.EqualFold(strings.TrimSpace(e.NextActor), nextActorInternal) {
-		return true
-	}
-	return parkconsent.UnconditionalInternalDelay(reason)
-}
 
 // internalParkDelay reports whether a date park is evidently the supervisor's own postponement. An owner decision
 // is never converted into this consent; an explicitly external wait keeps its original behavior even when its
@@ -106,10 +102,8 @@ func internalParkDelay(p Parked) bool {
 	if p.Evidence != nil && strings.EqualFold(strings.TrimSpace(p.Evidence.NextActor), nextActorExternal) {
 		return false
 	}
-	if !parkEvidenceHasExternalObject(p.Evidence) {
-		return true
-	}
-	return internalDelayReason(p.Evidence, p.Reason)
+	// A named external object with no explicit next actor is the supervisor's own step only when it says so.
+	return !parkEvidenceHasExternalObject(p.Evidence) || strings.EqualFold(strings.TrimSpace(p.Evidence.NextActor), nextActorInternal)
 }
 
 // parkDelayDecisionForLang builds the consent decision. why_owner=priority keeps it out of irreversible/
@@ -148,6 +142,31 @@ func committedDue(t Todo, plan *TaskPlan, loc *time.Location) time.Time {
 	return by
 }
 
+// autonomousParkDelay reports whether self's internal date park p of supervised task t parks with no owner card (under
+// autonomous, for a trusted supervisor, within parkconsent.Autonomous's limits), rewording a consent wake the hub filled in.
+func (s *Service) autonomousParkDelay(ctx context.Context, self string, t Todo, p *Parked) bool {
+	if eff := s.settings(ctx); t.Supervision == nil || !eff.autonomousOn() || !s.isTrustedSupervisorID(ctx, eff, self) {
+		return false // an unsupervised task takes the guided path, which refuses its park
+	}
+	if plan, _ := s.loadPlan(ctx, t.PlanID); !parkconsent.Autonomous(p.Until, time.Now(), committedDue(t, plan, s.location(ctx)), internalParkChain(t.Supervision)) {
+		return false
+	} else if p.Evidence != nil && p.Evidence.Wake == parkconsent.ConsentWake {
+		p.Evidence = p.Evidence.clone()
+		p.Evidence.Wake = parkconsent.AutonomousWake
+	}
+	return true
+}
+
+// internalParkChain counts the internal date parks ending v's reviews while it is still parked (nil v: none).
+func internalParkChain(v *Supervision) (n int) {
+	for r := v.parking(); r != nil && n < len(v.Reviews); n++ {
+		if r = &v.Reviews[len(v.Reviews)-1-n]; r.Verdict != reviewParked || !internalParkDelay(Parked{Reason: r.Reason, WaitingOn: r.WaitingOn, Evidence: r.Evidence}) {
+			break
+		}
+	}
+	return n
+}
+
 // pendingParkDelay returns the unconsumed consent on v's latest review.
 func pendingParkDelay(v *Supervision) (*TaskReview, *parkDelayState) {
 	if v == nil || v.State != reviewNeedsUser || len(v.Reviews) == 0 {
@@ -162,29 +181,12 @@ func pendingParkDelay(v *Supervision) (*TaskReview, *parkDelayState) {
 
 // parkDelayOptionID maps the label chosen on this ask to its stable option id.
 func parkDelayOptionID(a *acceptAsk, label string) string {
-	if a == nil {
-		return ""
-	}
-	for _, o := range a.Options {
-		if o.Label == label {
-			return string(o.ID)
-		}
-	}
-	if a.Recommend == label {
-		for _, o := range a.Options {
-			if o.Label == label {
-				return string(o.ID)
-			}
+	for i := 0; a != nil && i < len(a.Options); i++ {
+		if a.Options[i].Label == label {
+			return string(a.Options[i].ID)
 		}
 	}
 	return ""
-}
-
-func (p *parkDelayState) answerLabel(agree bool, l i18n.Lang) string {
-	if agree {
-		return i18n.T(l, "assistant-reports.park_delay_agree")
-	}
-	return i18n.T(l, "assistant-reports.park_delay_now")
 }
 
 // decideParkDelay handles an explicit answer to the internal-delay consent. The decision row and answered ask are
@@ -201,10 +203,8 @@ func (s *Service) decideParkDelay(ctx context.Context, t Todo, a *acceptAsk, lab
 	if agree && !pending.Until.After(now) {
 		agree = false // the requested time passed while awaiting consent: resume now instead of parking in the past
 	}
-	choice := label
-	if choice == "" {
-		choice = pending.answerLabel(agree, s.botLang(ctx))
-	}
+	key := map[bool]string{true: "assistant-reports.park_delay_agree", false: "assistant-reports.park_delay_now"}[agree]
+	choice := cmp.Or(label, i18n.T(s.botLang(ctx), key)) // with no label, the answer is the option it took
 	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 		cr, cp := pendingParkDelay(cur.Supervision)
 		return cr != nil && cr.At.Equal(r.At) && cp != nil

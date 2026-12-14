@@ -55,12 +55,13 @@ internal fun rememberAssistantConversationPreparation(
     val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
         snapshot.copy(conversationOrder = conversationArrangeUi.order)
     } else snapshot
-    val groups = remember(orderedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
+    val conversationTreeEnabled = sidebarConversationTreeEnabled()
+    val groups = remember(conversationTreeEnabled, orderedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
         conversationGroups(orderedSnapshot.copy(conversations = history.tagged(orderedSnapshot.conversations.filter {
             !it.deleted && it.key !in archived && it.key !in history.deleted
         }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
-        })), query, words, activeTag = history.activeTag)
+        })), query, words, activeTag = history.activeTag, conversationTreeEnabled = conversationTreeEnabled)
     }
     val latestArrangeActivityIds = rememberUpdatedState(groups.others.map { it.sessionId })
     val beginArrange: (() -> Unit)? = conversationArranger?.let { controller ->
@@ -103,7 +104,7 @@ internal fun rememberAssistantConversationPreparation(
     }
     val tagChoices = remember(knownChats) { inUseConversationTags(knownChats) }
     val (foundChats, searchPartial) = rememberFoundChats(
-        query, remember(groups) { (groups.directions + groups.others).distinctBy { it.sessionId } },
+        query, remember(groups) { (groups.directions + groups.pinned + groups.others).distinctBy { it.sessionId } },
         knownChats.withConversationTag(history.activeTag), searchOn, pageManagement, managerKey,
         activeTag = history.activeTag)
     return AssistantConversationPreparation(groups, beginArrange, knownChats, tagChoices, foundChats, searchPartial)

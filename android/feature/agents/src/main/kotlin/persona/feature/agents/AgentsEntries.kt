@@ -93,6 +93,9 @@ val LocalAgentsDraftSource = staticCompositionLocalOf<AgentsDraftSource?> { null
 /** App supplies a service bound to the active pairing and pinned HTTP route. */
 val LocalAgentCreationService = staticCompositionLocalOf<AgentCreationService?> { null }
 
+/** App supplies the authority-bound sharing provider for the active hub groups. */
+val LocalAgentSharesProvider = staticCompositionLocalOf<AgentSharesProvider?> { null }
+
 @Suppress("UNUSED_PARAMETER")
 fun EntryProviderScope<NavKey>.agentsEntries(
     navigator: Navigator,
@@ -186,15 +189,19 @@ fun AgentsListHost(
     androidx.compose.runtime.CompositionLocalProvider(
         LocalAgentsOperations provides (wiring.operations ?: LocalAgentsOperations.current),
         LocalAgentCreationService provides (wiring.creation ?: LocalAgentCreationService.current),
+        LocalAgentSharesProvider provides (wiring.agentShares ?: LocalAgentSharesProvider.current),
         LocalAgentsDraftSource provides (wiring.drafts ?: LocalAgentsDraftSource.current),
         persona.feature.chat.LocalHostAbilities provides hostAbilities,
     ) {
         val operations = LocalAgentsOperations.current
         val tasksStore = dependencies.tasks() ?: wiring.tasks
         val assistant = persona.core.designsystem.currentAssistant()
+        val appBuild = remember(context) {
+            runCatching { context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode }.getOrDefault(1L)
+        }
         val model = viewModel(viewModelStoreOwner = owner, key = "agents:${wiring.scope}:${operations?.operations?.scope.orEmpty()}") {
             AgentsViewModel(dependencies.sessions(), dependencies.interactions(), dependencies.connection(), dependencies.sender(), dependencies.preferences(), operations, wiring.mainSender,
-                wiring.scope.ifEmpty { operations?.operations?.scope.orEmpty() }, renamer, tasksStore, hubUpdates = dependencies.hubUpdates(), machineManagement = dependencies.machines(),
+                wiring.scope.ifEmpty { operations?.operations?.scope.orEmpty() }, renamer, tasksStore, hubUpdates = dependencies.hubUpdates(), appBuild = appBuild, machineManagement = dependencies.machines(),
                 hubGroups = dependencies.groups(), listContext = kotlinx.coroutines.Dispatchers.Default, archiveService = wiring.archives,
                 listAdapter = dependencies.listAdapter(), visibleChat = dependencies.visibleChat(), heldChat = dependencies.heldChat(),
                 finishedChat = dependencies.finishedChat())

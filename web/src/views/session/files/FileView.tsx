@@ -54,12 +54,18 @@ import { formatNumber, t } from "../../../i18n";
 import { snapshotRevision } from "../../../lib/text-digest";
 import { findMarkdownRange, revealMarkdownRange } from "./markdown-anchor";
 import { keepSource, keepSpot, keptSource, keptSpot, type Spot } from "../../../lib/panel-memory";
+import { takeVideoPlayback, usePanel } from "../../../lib/panel";
 import { lazyOverlay } from "../../LazyOverlay";
 import { defaultReviewTitle } from "../../../sharing/review-assets";
 import { matchReviewSnapshotForFile, useReviewSnapshots } from "../../../sharing/review-unread";
 import { FileExternalReviewsBanner } from "./FileExternalReviewsBanner";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import { NARROW, useMedia } from "../../../lib/viewport";
+import {
+  FILE_BROWSER_COPY_PATH,
+  FILE_BROWSER_DOWNLOAD,
+  projectFileBrowserToolbar,
+} from "./file-browser-toolbar-placements";
 import {
   FILE_EDIT,
   FILE_PREVIEW_HISTORY,
@@ -68,7 +74,7 @@ import {
   FILE_REVIEW_COMMENTS,
   FILE_VIEW_MODE,
   projectFilePreviewToolbar,
-  type FilePreviewToolbarEntryID,
+  type FileViewHeaderEntryID,
 } from "./file-preview-toolbar-placements";
 
 const ReviewShareDialog = lazyOverlay(() => import("../../../sharing/ReviewShareDialog").then((m) => m.default));
@@ -438,9 +444,13 @@ export function FileView({
     () => projectFilePreviewToolbar(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
+  const browserPlacement = useMemo(
+    () => projectFileBrowserToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const problem = f ? editProblem(f, doc.next === 0) : null;
   const downloadLabel = saving ? t("session-files-fileview.downloading") : t("session-files-fileview.download");
-  const governedActions: Record<FilePreviewToolbarEntryID, HeaderAction | null> = {
+  const governedActions: Record<FileViewHeaderEntryID, HeaderAction | null> = {
     [FILE_VIEW_MODE]: views ? {
       key: "view",
       node: (
@@ -527,6 +537,15 @@ export function FileView({
     .map((id) => governedActions[id])
     .filter((item): item is HeaderAction => item !== null);
   const moreGoverned: MenuItem[] = toolbarPlacement.more.flatMap((id) => governedActions[id]?.menu ?? []);
+  const copyPathVis = browserPlacement.visibility[FILE_BROWSER_COPY_PATH];
+  const downloadVis = browserPlacement.visibility[FILE_BROWSER_DOWNLOAD];
+  const copyPathMenu: MenuItem =
+    // ui-placement-ok: keeps path copying reachable in narrow headers or when tucked into More
+    { key: "copy", label: t("session-files-fileview.copy_path"), icon: "copy", onSelect: () => copyText(f?.path || path) };
+  const moreItems: MenuItem[] = [
+    ...moreGoverned,
+    ...(copyPathVis === "more" ? [copyPathMenu] : []),
+  ];
   // the buttons fold into ⋯ from the end as the panel narrows, the switch last (ui/HeaderActions.tsx)
   const items: HeaderAction[] = [
     ...pinnedGoverned,
@@ -540,20 +559,17 @@ export function FileView({
         { key: "folder", label: t("files-nav.show_in_files"), icon: "folder" as const, onSelect: () => onShowInFolder(f?.path || path) },
       ],
     }] : []),
-    {
+    ...(copyPathVis === "pinned" ? [{
       key: "copy",
       node:
-        // ui-placement-ok: copies the current file path
+        // ui-placement-ok: projected core/files.copy-path header action
         <IconButton icon="copy" label={t("session-files-fileview.copy_path")} onClick={() => copyText(f?.path || path)} />,
-      menu: [
-        // ui-placement-ok: keeps path copying reachable in narrow headers
-        { key: "copy", label: t("session-files-fileview.copy_path"), icon: "copy", onSelect: () => copyText(f?.path || path) },
-      ],
-    },
-    ...(kind !== "directory" ? [{
+      menu: [copyPathMenu],
+    }] : []),
+    ...(kind !== "directory" && downloadVis !== "hidden" ? [{
       key: "download",
       node:
-        // ui-placement-ok: downloads the current file from the preview
+        // ui-placement-ok: projected core/files.download preview action
         <IconButton icon="arrowDown" label={downloadLabel} onClick={download} disabled={!f || saving || doc.changed} />,
       menu: [
         // ui-placement-ok: keeps file download reachable in narrow headers
@@ -561,7 +577,7 @@ export function FileView({
       ],
     }] : []),
   ];
-  const actions = <HeaderActions items={items} menu={moreGoverned} label={t("session-files-fileview.more_actions")} />;
+  const actions = <HeaderActions items={items} menu={moreItems} label={t("session-files-fileview.more_actions")} />;
 
   let body: React.ReactNode;
   if (doc.changed) {
@@ -600,7 +616,7 @@ export function FileView({
   } else if (kind === "image" && !(typeof f.text === "string" && mode === "source")) {
     body = <ImageView file={f} src={inlineSrc(mid, f, cwd)} fallback={/^image\/hei[cf]/.test(f.mime ?? "") || /\.(heic|heif)$/i.test(f.name) ? fileThumbURL(mid, f.path, cwd, 1024) : undefined} />;
   } else if (kind === "video" || kind === "audio") {
-    body = <MediaView mid={mid} cwd={cwd} file={f} kind={kind} />;
+    body = <MediaView mid={mid} cwd={cwd} requestedPath={path} file={f} kind={kind} />;
   } else if (kind === "pdf") {
     body = <PdfView file={f} src={f.stream ? inlineSrc(mid, f, cwd) : ""} />;
   } else if (kind === "html" && mode === "rendered" && !(doc.next > 0 && !wantAll)) {
@@ -1336,7 +1352,15 @@ export function viewerImage(file: FileContent, src: string, fallback: boolean): 
 }
 
 /** A video or an audio file, playing from file/download by Range (or the old base64 when it is all there). */
-function MediaView({ mid, cwd, file, kind }: { mid: string; cwd?: string; file: FileContent; kind: "video" | "audio" }) {
+function MediaView({ mid, cwd, requestedPath, file, kind }: { mid: string; cwd?: string; requestedPath: string; file: FileContent; kind: "video" | "audio" }) {
+  const panel = usePanel();
+  const playLinkedVideo = useCallback((video: HTMLVideoElement | null) => {
+    // The panel keeps the clicked path, while file.path can have the node's home directory expanded.
+    if (video && takeVideoPlayback(panel, mid, requestedPath)) {
+      // A browser may refuse audible playback. Leave the native controls available.
+      void video.play().catch(() => {});
+    }
+  }, [panel, mid, requestedPath]);
   if (!file.stream && file.truncated)
     return <Empty icon="info" title={t("session-files-fileview.hub_too_old_media")} detail={t("session-files-fileview.hub_too_old_media_detail", { size: bytes(file.size) })} />;
   return (
@@ -1347,7 +1371,7 @@ function MediaView({ mid, cwd, file, kind }: { mid: string; cwd?: string; file: 
         <span>{file.mime}</span>
       </div>
       <div className={cx("flex min-h-0 flex-1 items-center justify-center overflow-auto p-6", kind === "video" ? "selection-inverted bg-black/90" : "bg-inset")}>
-        {kind === "video" ? <MediaPlayer mid={mid} path={file.path} cwd={cwd} kind="video" className="max-h-full max-w-full" /> : (
+        {kind === "video" ? <MediaPlayer mid={mid} path={file.path} cwd={cwd} kind="video" videoRef={playLinkedVideo} className="max-h-full max-w-full" /> : (
           <div className="flex w-full max-w-[560px] flex-col items-center gap-4 rounded-[16px] bg-surface p-6 shadow-hairline">
             <span className="flex size-16 items-center justify-center rounded-full bg-accent-tint text-accent-ink">
               <Icon name="play" size={26} />

@@ -9,6 +9,27 @@ import (
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
+type AgentNote struct {
+	Path  string
+	Title string
+	Text  string
+}
+
+type AgentNotesDispatch struct {
+	Lang    string
+	Full    []AgentNote
+	Index   []AgentNote
+	Omitted int
+}
+
+func RenderAgentNotesDispatch(in AgentNotesDispatch) string {
+	return render("agents/notes_dispatch", in)
+}
+
+func RenderAgentBackgroundNotice(lang string) string {
+	return render("agents/background_notice", struct{ Lang string }{lang})
+}
+
 func RenderAgentSessionName() string { return render("agents/session_name", nil) }
 
 // AgentSessionNameInput contains only bounded dialogue, never machine paths or credentials. Language is a trusted
@@ -155,6 +176,17 @@ func RenderRuntimeStepDesyncContinue(language string, tools []string, collision 
 		Language, Tools string
 		Collision       bool
 	}{language, strings.Join(tools, ", "), collision})
+}
+
+// RenderUpstreamInvalidArgumentContinue is what the manager sends a conversation the model service refused with its
+// bare generic HTTP 400 (proto.TurnErrorUpstreamInvalidArgument, docs/assistant/agent-work.md "Upstream invalid
+// argument"), under the autonomous tier only: tools are the names of the calls the runtime cancelled after the refusal,
+// never their arguments; model, when given, is the other healthy model this one continue runs on. The prompt is
+// English single-source; language is accepted for caller compatibility and does not change the instruction text.
+func RenderUpstreamInvalidArgumentContinue(language string, tools []string, model string) string {
+	return render("agents/upstream_invalid_argument_continue", struct {
+		Language, Tools, Model string
+	}{language, strings.Join(tools, ", "), model})
 }
 
 // LimitFallbackMarker starts agents/limit_fallback_continue in every language: ParseInjected knows it by this line.
@@ -576,4 +608,9 @@ func RenderPlaceholderReplyResume(language string, attempt, most int) string {
 		Language      string
 		Attempt, Most int
 	}{language, attempt, most})
+}
+
+// RenderResourceLaneNotice tells one Agent about its lease without assigning it a task.
+func RenderResourceLaneNotice(kind, lane, id, reason, until string) string {
+	return render("agents/resource_lane", struct{ Kind, Lane, ID, Reason, Until string }{kind, lane, id, reason, until})
 }
