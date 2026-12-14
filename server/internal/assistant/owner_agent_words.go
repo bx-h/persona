@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,6 +63,15 @@ func (h ownerWordsHost) WakeSupervisor(task, key, detail string) {
 	h.s.signal(superviseSignal{Todo: task, Kind: sigOwnerWords, Key: key, Detail: detail})
 }
 
+// TellLeader sends a direction's leader conversation the same message with no task (a standing instruction, #29466).
+func (h ownerWordsHost) TellLeader(ctx context.Context, direction, key, detail string) bool {
+	ok := h.s.validateSupervisorLead(ctx, direction) == nil // a current leader with a conversation of its own
+	if ok {
+		h.s.signal(superviseSignal{Kind: sigOwnerWords, To: direction, Key: key, Detail: detail})
+	}
+	return ok
+}
+
 // CreateTask is task_create's create path, with the triage's id for the task.
 func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, project string) error {
 	row := h.s.newTaskTodoRow(ctx, id, title, notes, "", "", project, "", "", "")
@@ -89,6 +99,39 @@ func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.S
 			(c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(*c) != SpaceHealth
 	})
 	return rows
+}
+
+func (h ownerWordsHost) ActivityVisible(ctx context.Context, session proto.Session) bool {
+	return !h.activityReader().hides(ctx, session)
+}
+
+func (h ownerWordsHost) activityReader() conversationReader {
+	return conversationReader{service: h.s, excludeSensitive: true}
+}
+
+func (h ownerWordsHost) ActivityConversations(ctx context.Context) (map[[2]string]string, error) {
+	list, main, err := h.activityReader().list(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	titles := make(map[[2]string]string, len(list))
+	for _, session := range list {
+		titles[[2]string{session.MachineID, session.SessionID}] = conversationName(session, main)
+	}
+	return titles, nil
+}
+
+func (h ownerWordsHost) ActivityAgent(ctx context.Context, machine, session string) (string, string, bool) {
+	row, listed := h.s.nodeSession(machine, session)
+	fleet, known := h.s.fleetMachine(machine)
+	if !listed || runSpace(row) != "" || assistantRow(row, fleet, known) || row.IsSubagent || row.LogicalPlaceholder || row.IsDeleted() || !h.ActivityVisible(ctx, row) {
+		return "", "", false
+	}
+	return ownTitle(row), row.Cwd, true
+}
+
+func (h ownerWordsHost) ActivityKnowledge(ctx context.Context) (*kb.Engine, error) {
+	return h.s.knowledge.Get(ctx)
 }
 
 // OwnersOwn: a call from one of the owner's own conversations: not a guest, none that writes to other people, never
@@ -141,7 +184,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 }
 
 func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {
-	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, Source: src})
+	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, OriginRef: progress.Purpose, Source: src})
 	if err == nil {
 		h.s.titleSet(c.MachineID, c.SessionID, title, titleByAssistant)
 	}

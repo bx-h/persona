@@ -152,10 +152,11 @@ type InboxDraft struct {
 
 func RenderInboxDraft(d InboxDraft) string { return render("inbox/draft", d) }
 
-// InboxDraftInput is the item and how the user wants to answer (inbox/draft_input).
+// InboxDraftInput is the item, optional internal background context, and how the user wants to answer (inbox/draft_input).
 type InboxDraftInput struct {
 	Language    string // Native language name; empty preserves the legacy Chinese output.
 	Item        InboxItem
+	Background  *InboxDraftContext // nil when no KB, task, or reply-target enrichment is available
 	Instruction string
 	// OwnerStyleSamples are recent pure human-typed messages written by the owner in this
 	// conversation, wrapped as untrusted style-only reference inside <OwnerStyleTag>.
@@ -171,6 +172,36 @@ type InboxDraftInput struct {
 	OwnerStyleProfileTag string
 }
 
+// InboxDraftContext carries bounded internal background from the knowledge base and tasks for drafting a reply.
+// Every field is internal reference only and must be escaped with ctx/attr in templates.
+type InboxDraftContext struct {
+	Now          string              // Latest message time in the user's timezone, e.g. "2026-11-25 11:21 (Wed)"
+	ReplyTarget  string              // Who and which latest message the reply directly answers
+	ReplyTo      string              // Where the reply will be sent
+	ChatName     string              // KB chat name
+	ChatSummary  string              // KB chat summary.md (clipped and sanitized)
+	PersonName   string              // KB sender name
+	PersonInfo   string              // Compact sender profile (note, pinned facts, importance, tags; no private DM summaries)
+	Projects     []InboxDraftProject // Relevant KB projects with summary and recent timeline lines
+	Tasks        []InboxDraftTask    // Relevant active or recently completed tasks (internal IDs stripped)
+	ExtraHistory string              // Earlier same-chat messages from KB beyond the connector window
+	OwnerStyle   []string            // Owner's own recent messages in this chat as tone/style samples
+}
+
+// InboxDraftProject is one KB project's bounded context for drafting a reply.
+type InboxDraftProject struct {
+	Name    string
+	Summary string
+	Recent  []string
+}
+
+// InboxDraftTask is one active or recently completed task's bounded context for drafting a reply.
+type InboxDraftTask struct {
+	Title  string
+	State  string
+	Detail string
+}
+
 func RenderInboxDraftInput(in InboxDraftInput) string {
 	if len(in.OwnerStyleSamples) > 0 && in.OwnerStyleTag == "" {
 		in.OwnerStyleTag = "owner-style-samples"
@@ -179,6 +210,42 @@ func RenderInboxDraftInput(in InboxDraftInput) string {
 		in.OwnerStyleProfileTag = "owner-style-profile"
 	}
 	return render("inbox/draft_input", in)
+}
+
+// InboxDraftAgent is the first message of an on-demand drafting Agent session (POST /api/v1/inbox/{id}/draft-agent).
+// The session runs under OriginInbox (read-only sandbox) and writes its drafted reply back via inbox_suggest(item, kind="reply").
+type InboxDraftAgent struct {
+	Language             string // Native language name; empty preserves the legacy Chinese output.
+	Owner                string
+	EventID              string
+	Title                string
+	Item                 InboxItem
+	Background           *InboxDraftContext
+	OwnerStyleSamples    []string
+	OwnerStyleTag        string
+	OwnerStyleProfile    string
+	OwnerStyleProfileTag string
+	ToneCard             string
+	Notes                string
+	Context              []ExtensionContext
+	Instruction          string
+	KnowledgeDir         string
+	ChatID               string
+	Lark                 *InboxAgentLark
+	Doc                  *InboxAgentDoc
+	Moment               *InboxAgentMoment
+	Mail                 *InboxAgentMail
+	Connector            *InboxAgentConnector
+}
+
+func RenderInboxDraftAgent(a InboxDraftAgent) string {
+	if len(a.OwnerStyleSamples) > 0 && a.OwnerStyleTag == "" {
+		a.OwnerStyleTag = "owner-style-samples"
+	}
+	if a.OwnerStyleProfile != "" && a.OwnerStyleProfileTag == "" {
+		a.OwnerStyleProfileTag = "owner-style-profile"
+	}
+	return render("inbox/draft_agent", a)
 }
 
 // InboxJudge is the system prompt that links an item to one of the user's tasks (inbox/judge): since phase 1 every
@@ -232,6 +299,16 @@ type InboxAgent struct {
 	// leaves the legacy prompt byte-identical.
 	AutoStartAgent        bool
 	AutoStartDelayMinutes int
+	AutoStartDelaySeconds int
+	// ResponseTier carries the optional L1/L2 response tier ("direct_reply" or "agent_eligible") for this matter.
+	ResponseTier string
+	// ReusedFromChat is true when an existing healthy AI twin session from a recently closed matter in the same
+	// chat is reused for this new independent event (PreviousTitle names the closed predecessor when available).
+	ReusedFromChat bool
+	PreviousTitle  string
+	// RecentChatMatters lists bounded summaries of recently closed matters in the same chat (within the short
+	// reuse window) so a fresh twin session avoids redoing recent KB/chat lookups without cross-event bleed.
+	RecentChatMatters []InboxRecentChatMatter
 	// Resumed: the conversation that handled the event is gone; Recap and Chain are where it got to.
 	Resumed bool
 	Recap   string
@@ -278,6 +355,28 @@ type InboxAgent struct {
 	RichContext *InboxAgentRichContext
 }
 
+// EffectiveAutoStartDelaySeconds returns AutoStartDelaySeconds when set, falling back to AutoStartDelayMinutes*60.
+func (a InboxAgent) EffectiveAutoStartDelaySeconds() int {
+	if a.AutoStartDelaySeconds > 0 {
+		return a.AutoStartDelaySeconds
+	}
+	if a.AutoStartDelayMinutes > 0 {
+		return a.AutoStartDelayMinutes * 60
+	}
+	return 0
+}
+
+// AutoStartDelayIsWholeMinutes reports whether the effective auto-start delay is a positive exact multiple of 60 seconds.
+func (a InboxAgent) AutoStartDelayIsWholeMinutes() bool {
+	s := a.EffectiveAutoStartDelaySeconds()
+	return s > 0 && s%60 == 0
+}
+
+// AutoStartDelayDisplayMinutes returns the effective auto-start delay in whole minutes.
+func (a InboxAgent) AutoStartDelayDisplayMinutes() int {
+	return a.EffectiveAutoStartDelaySeconds() / 60
+}
+
 // InboxAgentRichContext holds bounded, privacy-filtered local context for the automatic Inbox AI twin
 // (inbox/agent_rich_context). All fields are optional; nil omits the entire block.
 type InboxAgentRichContext struct {
@@ -318,6 +417,15 @@ type InboxLinkedAgent struct {
 	Machine string
 	Session string
 	Title   string
+}
+
+// InboxRecentChatMatter summarizes one recently closed matter from the same chat for short-window continuity.
+type InboxRecentChatMatter struct {
+	Title   string
+	Summary string
+	Recap   string
+	Outcome string
+	Closed  string // human-readable time in the owner's timezone
 }
 
 // InboxAgentLark is the item's Feishu chat; Account is the gateway account it is in when that is not lark.account.
@@ -422,6 +530,7 @@ const (
 	NoteHandback     = "inbox/handling/handback"
 	NoteRejected     = "inbox/handling/rejected"
 	NoteInstructed   = "inbox/handling/instructed"
+	NoteContinue     = "inbox/handling/continue"
 	NoteClosed       = "inbox/handling/closed"
 	NoteSelfReplied  = "inbox/handling/self_replied"
 	NoteSelfRead     = "inbox/handling/self_read"

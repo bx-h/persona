@@ -6,7 +6,8 @@ import { t } from "../i18n";
 import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
 import { engineName } from "../lib/engine-names";
-import { sessionTitle } from "../lib/format";
+import { activityOf, baseName, sessionTitle } from "../lib/format";
+import { filedSessionRoute } from "../lib/direction-sessions";
 import { holdSidebarScroll } from "../lib/sidebar-api";
 import { sidebarKeepPlace } from "../lib/labs";
 import { openNewAgent } from "../lib/new-agent";
@@ -17,7 +18,6 @@ import { machineWithHub } from "../lib/mesh";
 import { agentLabel } from "../lib/mentions";
 import { href, navigate, type Route } from "../lib/router";
 import { rememberSessionRow, useStore } from "../lib/store";
-import { taskAgentLabel } from "../lib/direction-agent-tree";
 import { SectionAddView } from "./SectionAdd";
 import { useAgentRowStyle, type AgentRowStyle } from "../lib/agents-display";
 import { treeStateLabel, type LooseGroup, type TodoTree, type TreeProject, type TreeAgent, type TreeState, type TreeTodo } from "../lib/todo-tree";
@@ -25,8 +25,10 @@ import { findTodoForSpace, openTodoFromTag } from "../lib/todos";
 import type { AgentState, Machine, Session } from "../lib/types";
 import { Collapse, cx, SidebarFoldChevron } from "../ui/atoms";
 import { StatusMark, StateTally } from "../ui/StatusMark";
+import { CodingAgentAvatar } from "../ui/CodingAgentAvatar";
 import { foldedCounts, hasFoldedCounts } from "../lib/folded-counts";
 import { Icon, type IconName } from "../ui/icons";
+import { useRpgRoleIcons, type RpgRole } from "../ui/RpgRoleIcon";
 import { InfoTip } from "../ui/InfoTip";
 import { machineNode, termPaneNode, termSpaceNode, termTabNode, type MenuNode } from "../lib/node-menu-model";
 import { AtsSessionGroup } from "./agents/AtsSessionGroup";
@@ -34,7 +36,7 @@ import { contextMenuProps } from "../ui/context-menu";
 import type { MenuAt } from "../ui/menu-model";
 import type { TermSpace } from "../lib/terminals";
 import { LocateGeneration, useFolded } from "../lib/use-folded";
-import { stateCount, type WaitReason } from "../lib/state-labels";
+import { stateCount, stateName, type WaitReason } from "../lib/state-labels";
 import { neverConnected } from "../lib/add-computer";
 import { type GoFn, GroupCount, holdsRow, type NodeMenuFn, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "./SidebarParts";
 import { InGroupFill, SessionRow, ShellRow, UnreadTally, unreadShown } from "./SidebarRows";
@@ -45,6 +47,13 @@ import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
 import { storedValue, storeValue } from "../lib/compatibility";
 import { repoPlacementKey } from "../lib/sidebar-code-projects";
 import { spaceGroupLabel } from "../lib/space-name";
+
+/** In a task's tree, keep a distinct human title; never fall back to the checkout's name. */
+function taskAgentLabel(s: Session, task: string, position: number): string {
+  const title = s.title?.trim();
+  if (title && title !== task.trim() && title !== baseName(s.cwd) && title !== baseName(s.worktree) && !/[/\\]|^[a-z0-9]+(?:[-_][a-z0-9]+)+$/.test(title)) return title;
+  return t("sidebar.task_agent_number", { n: position });
+}
 
 type TreeRowProps = { showHost?: boolean; /** Before each agent row's glide key and its children's fold key: a second copy of a row (the sidebar's 常驻 tree) keeps its own, apart from the Agents list's. */ keyPrefix?: string; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu?: RowMenuFn; onNavigate?: () => void };
 
@@ -100,15 +109,16 @@ export function TodoTreeView({ tree, activeKey, sections, after, ...p }: { tree:
 }
 
 /** A section's title in the trees: its mark and its name ("By pinned"'s directions, and the groups beside them). */
-function SectionTitle({ icon, name }: { icon: IconName; name: string }) {
-  return <span className="flex min-w-0 items-center gap-1.5"><Icon name={icon} size={12} stroke={2} className="shrink-0 text-ink-3" /><span className="truncate normal-case tracking-normal text-[11.5px] text-ink-2">{name}</span></span>;
+function SectionTitle({ icon, rpgRole, name }: { icon: IconName; rpgRole?: RpgRole; name: string }) {
+  const rpgIcons = useRpgRoleIcons();
+  return <span className="flex min-w-0 items-center gap-1.5">{rpgIcons && rpgRole ? <rpgIcons.RpgRoleIcon role={rpgRole} size={18} /> : <Icon name={icon} size={12} stroke={2} className="shrink-0 text-ink-3" />}<span className="truncate normal-case tracking-normal text-[11.5px] text-ink-2">{name}</span></span>;
 }
 
 const TreeProjectSection = memo(function TreeProjectSection({ k, name, state, folded: initial, sessions, todos, direction, ...p }: { k: string; name: string; state: TreeState; folded: boolean; sessions: Session[]; todos: TreeTodo[]; direction?: TreeProject["direction"] } & TreeRowProps) {
   const [folded, toggle] = useFolded(k, initial, { follow: true, holds: holdsRow(sessions, p.activeKey) });
   return (
     <Section
-      title={<SectionTitle icon={direction ? (direction.secretary ? "person" : "target") : "folder"} name={name} />}
+      title={<SectionTitle icon={direction ? (direction.secretary ? "person" : "target") : "folder"} rpgRole={direction ? (direction.secretary ? "wizard" : "wraith") : undefined} name={name} />}
       folded={folded}
       onToggle={toggle}
       // a pinned direction (#4352) shows what it has going (its arc, its 等你 N, #6626) instead of one state word
@@ -230,12 +240,12 @@ export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirection
   // the link takes the touch row's height (touch-hit; the words truncate inside it, which would clip its square), so a
   // finger just off the words opens the to-do rather than folding it
   const title = td.todoId ? (
-    <a href={href({ name: "todos", id: td.todoId })} onClick={(e) => { e.preventDefault(); openTodoFromTag(td.todoId!, navigate, p.onNavigate); }} className="touch-hit min-w-0 flex-1 font-medium text-ink hover:underline"><span className="block truncate">{td.name}</span></a>
+    <a href={href({ name: "todos", id: td.todoId })} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); openTodoFromTag(td.todoId!, navigate, p.onNavigate); }} className="touch-hit min-w-0 flex-1 font-medium text-ink hover:underline"><span className="block truncate">{td.name}</span></a>
   ) : (
     <button type="button" onClick={toggle} className="min-w-0 flex-1 truncate text-left">{td.name}</button>
   );
   const state = td.taskState ? (
-    <DirectionStateText state={td.taskState} />
+    <DirectionStateText state={td.taskState} waitKind={td.wait} />
   ) : td.status === "usage_limit" ? (
     <span className="shrink-0 text-[11px] font-semibold whitespace-nowrap text-orange">{t("lib-usage-limit.short")}</span>
   ) : (
@@ -264,8 +274,18 @@ export const TreeTodoRows = memo(function TreeTodoRows({ td, top, alignDirection
 });
 
 function TaskAgentLink({ s, task, go }: { s: Session; task: string; go: GoFn }) {
+  const rpgIcons = useRpgRoleIcons();
   const to = { name: "session" as const, mid: s.machine_id, sid: s.session_id };
-  return <SectionAddView icon="chat" href={href(to)} label={t("sidebar.open_task_agent", { name: task })} onClick={(e) => { rememberSessionRow(s); keepPlaceGo(go, s)(to)(e); }} />;
+  const label = t("sidebar.open_task_agent", { name: task });
+  return (
+    <SectionAddView
+      icon="chat"
+      iconNode={rpgIcons ? <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(s)} size={18} title={label} decorative /> : undefined}
+      href={href(to)}
+      label={label}
+      onClick={(e) => { rememberSessionRow(s); keepPlaceGo(go, s)(to)(e); }}
+    />
+  );
 }
 
 /** A to-do group's copy of an Agent row (a key prefix): with Labs › "Keep the sidebar in place" on, opening it leaves the
@@ -278,6 +298,56 @@ function keepPlaceGo(go: GoFn, s: Session): GoFn {
       click(e);
     };
   };
+}
+
+/** A single Agent is the conversation's child, with a separate route to any backing to-do. */
+export function ConversationAgentRow({ session, todo, needsYou, keyPrefix, reg, hover, go }: {
+  session: Session;
+  todo?: { id: string; title: string };
+  needsYou?: boolean;
+} & Pick<TreeRowProps, "keyPrefix" | "reg" | "hover" | "go">) {
+  const conversations = useStore((s) => s.assistant?.conversations);
+  const rpgIcons = useRpgRoleIcons();
+  const to = filedSessionRoute(session, session, conversations);
+  const todoRoute: Route | undefined = todo && { name: "todos", id: todo.id };
+  const key = `${keyPrefix}s:${session.machine_id}/${session.session_id}`;
+  const ref = useMemo(() => reg(key), [reg, key]);
+  const state = needsYou ? "needs_you" : activityOf(session);
+  const title = sessionTitle(session);
+  const todoLabel = todo && t("sidebar.open_backing_todo", { title: todo.title });
+
+  return (
+    <div className="relative z-10 flex min-w-0 items-center rounded-control text-tree-row hover:bg-hover" ref={ref} onMouseEnter={() => hover(key)}>
+      <a
+        data-conversation-agent
+        href={href(to)}
+        onClick={(e) => {
+          if (to.name === "session") rememberSessionRow(session);
+          keepPlaceGo(go, session)(to)(e);
+        }}
+        onFocus={() => hover(key)}
+        onBlur={() => hover(null)}
+        className="sidebar-row flex min-w-0 flex-1 items-center gap-1.5 rounded-control px-2 text-ink [@media(pointer:coarse)]:min-h-11"
+      >
+        <StatusMark state={state} size="sm" label={false} />
+        {rpgIcons ? <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(session)} size={18} decorative /> : <CodingAgentAvatar session={session} size={16} markSize={15} ring="canvas" decorative />}
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className={cx("shrink-0 whitespace-nowrap text-submeta", state === "working" ? "text-orange" : state === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(state)}</span>
+      </a>
+      {todoRoute && (
+        <a
+          data-conversation-agent-todo
+          href={href(todoRoute)}
+          onClick={go(todoRoute)}
+          aria-label={todoLabel}
+          title={todoLabel}
+          className="flex size-6 shrink-0 items-center justify-center rounded-control text-ink-3 hover:bg-hover-2 hover:text-ink [@media(pointer:coarse)]:size-11"
+        >
+          <Icon name="todo" size={12} stroke={2} />
+        </a>
+      )}
+    </div>
+  );
 }
 
 /** An agent and, folded under it, the agents it spawned for the same todo. */
@@ -295,7 +365,7 @@ const TreeAgentRows = memo(function TreeAgentRows({ a, depth, showHost, keyPrefi
           </button>
         )}
         <div className="min-w-0 flex-1">
-          <SessionRow s={s} label={taskTitle === undefined ? undefined : taskAgentLabel(s, taskTitle, position)} hideTitleDetail={taskTitle !== undefined} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={keyPrefix ? keepPlaceGo(go, s) : go} host={showHost && sessionHost(s) !== "herdr" && sessionHost(s) !== "botmux" ? engineName(sessionHost(s)) : undefined} onMenu={onRowMenu} />
+          <SessionRow s={s} spawned={depth > 0} label={taskTitle === undefined ? undefined : taskAgentLabel(s, taskTitle, position)} hideTitleDetail={taskTitle !== undefined} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={keyPrefix ? keepPlaceGo(go, s) : go} host={showHost && sessionHost(s) !== "herdr" && sessionHost(s) !== "botmux" ? engineName(sessionHost(s)) : undefined} onMenu={onRowMenu} />
         </div>
       </div>
       {a.children.length > 0 && (

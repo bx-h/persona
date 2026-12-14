@@ -221,9 +221,6 @@ func (in *fakeInbox) hubModels() HubModels {
 	}
 	out.TriageAI, out.JudgeAI = over(purposeTriage), over(purposeJudge)
 	out.KBAI = over(purposeDraft, models.PurposeTranslate)
-	if out.KBAI == nil {
-		out.KBAI = out.TriageAI
-	}
 	return out
 }
 
@@ -860,6 +857,41 @@ func (s *inboxMemStore) saved(id string) bool {
 	return s.ids[id] > 0
 }
 
+// inboxOver is inboxMemStore with some methods replaced, as fleetOver is fleetMem: a func field set runs instead of
+// the method of its name, a nil one runs inboxMemStore's own.
+type inboxOver struct {
+	*inboxMemStore
+	putInboxItem      func(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error
+	inboxItems        func(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error
+	deleteInboxSource func(ctx context.Context, source string, ids []string) ([]string, error)
+	putSetting        func(ctx context.Context, key string, v any) error
+}
+
+func (o *inboxOver) PutInboxItem(ctx context.Context, id string, data []byte, updatedAt time.Time, doneAt *time.Time) error {
+	if o.putInboxItem != nil {
+		return o.putInboxItem(ctx, id, data, updatedAt, doneAt)
+	}
+	return o.inboxMemStore.PutInboxItem(ctx, id, data, updatedAt, doneAt)
+}
+func (o *inboxOver) InboxItems(ctx context.Context, doneSince time.Time, each func(raw []byte) error) error {
+	if o.inboxItems != nil {
+		return o.inboxItems(ctx, doneSince, each)
+	}
+	return o.inboxMemStore.InboxItems(ctx, doneSince, each)
+}
+func (o *inboxOver) DeleteInboxSource(ctx context.Context, source string, ids []string) ([]string, error) {
+	if o.deleteInboxSource != nil {
+		return o.deleteInboxSource(ctx, source, ids)
+	}
+	return o.inboxMemStore.DeleteInboxSource(ctx, source, ids)
+}
+func (o *inboxOver) PutSetting(ctx context.Context, key string, v any) error {
+	if o.putSetting != nil {
+		return o.putSetting(ctx, key, v)
+	}
+	return o.inboxMemStore.PutSetting(ctx, key, v)
+}
+
 // inboxHub is an assistant whose inbox runs on a fakeInbox, under the names the hub's inbox tests used: h.inbox is
 // the inbox's state, h.collectInbox a round of the sources. Its knowledge base is its own (newInboxHubKB).
 type inboxHub struct {
@@ -905,7 +937,8 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 		t.Cleanup(s.knowledge.End)
 	}
 	in.svc = s
-	// This fixture's synthetic translation model is exposed through legacy.kb, independently of screening.
+	// Keep the synthetic screening connection separate so tests can script drafting and translation through legacy.kb.
+	setModel(t, s, purposeTriage, ModelBinding{Provider: "legacy.triage"})
 	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
 	h := &inboxHub{Service: s, f: f, in: in, st: st}
 	h.Service.inbox.init()

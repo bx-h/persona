@@ -16,7 +16,7 @@ import (
 
 // Declarative UI (docs/extensions/extensions.md "Declarative UI"): a plugin never runs code in the apps. It answers ui.render with a View
 // — a few fixed kinds of items — and the apps draw it with their own components (each style's, in light and dark);
-// a button's action goes back to the plugin (ui.action). The same View is drawn by iOS, Android and the web.
+// actions call the plugin (ui.action) unless handled locally. The same View is drawn by iOS, Android and the web.
 
 // UIItem is a contribution to ui: a place in the apps a plugin draws.
 type UIItem struct {
@@ -167,9 +167,11 @@ var UIIcons = wire.NavIcons
 // graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition; 14 reactive
 // DataModel, $expr bindings, Action.set, display_mode, and cell_strip / matrix_grid / diagram / formula / control_bar
 // primitives; 15 conditional visibility, graph edge labels and tones, graph steps, and sortable tables with sparse
-// cell styles. An app says which it draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View
-// what the app does not know, or draws it with what it knows (Fit).
-const UIVersion = 15
+// cell styles; 16 a header's thumbnail; 17 a chart's reference lines and bands, a series' own kind and axis, the right
+// axis's unit and missing points (#30085); 18 local field bindings, copy actions, column spans, collapsible sections
+// and sheet navigation (#31301). An app says which it draws (context.ui_version, 1 when it says nothing);
+// the hub leaves out of a View what the app does not know, or draws it with what it knows (Fit).
+const UIVersion = 18
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {
@@ -223,24 +225,26 @@ type UILauncher struct {
 
 // UIParams are ui.render's and ui.action's parameters: what to draw and where, for whom.
 type UIParams struct {
-	Contribution string            `json:"contribution"`
-	State        string            `json:"state"`
-	Action       string            `json:"action,omitempty"`
-	Values       map[string]string `json:"values,omitempty"`
+	Contribution string              `json:"contribution"`
+	State        string              `json:"state"`
+	Action       string              `json:"action,omitempty"`
+	Values       map[string]string   `json:"values,omitempty"`
+	Params       wire.WebBundleValue `json:"params,omitempty"`
 	// OwnerUIToken is set on a ui.action to an extension granted assistant.entries.write: one use, 30 seconds, it
 	// lets the managed rulebook write this action makes be stored as the owner's (extmgr/rulebook_tokens.go).
 	OwnerUIToken string `json:"owner_ui_token,omitempty"`
 	Placement    string `json:"placement"`
 	Size         string `json:"size"`
 	// UIVersion is what the app that asks draws (UIVersion at most): a plugin may draw an older app something it knows.
-	UIVersion      int                 `json:"ui_version"`
-	TZ             string              `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
-	Locale         string              `json:"locale,omitempty"` // the app's language ("zh-Hans-CN")
-	Platform       string              `json:"platform,omitempty"`
-	ViewerDeviceID wire.ViewerDeviceID `json:"viewer_device_id,omitempty"` // authenticated viewing device id (dev_<12hex>), omitted when unknown
-	Machine        *UIMachine          `json:"machine,omitempty"`
-	Launcher       *UILauncher         `json:"launcher,omitempty"`
-	Item           *UIInboxItem        `json:"item,omitempty"`
+	UIVersion                 int                          `json:"ui_version"`
+	ConversationPresentations []wire.WorkspacePresentation `json:"conversation_presentations,omitempty"`
+	TZ                        string                       `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
+	Locale                    string                       `json:"locale,omitempty"` // the app's language ("zh-Hans-CN")
+	Platform                  string                       `json:"platform,omitempty"`
+	ViewerDeviceID            wire.ViewerDeviceID          `json:"viewer_device_id,omitempty"` // authenticated viewing device id (dev_<12hex>), omitted when unknown
+	Machine                   *UIMachine                   `json:"machine,omitempty"`
+	Launcher                  *UILauncher                  `json:"launcher,omitempty"`
+	Item                      *UIInboxItem                 `json:"item,omitempty"`
 	// Files are the files the user uploaded for this action (Upload, action.upload), in the order picked: each in the
 	// extension's own data directory until ui.action returns.
 	Files []wire.UIFile `json:"files,omitempty"`

@@ -27,7 +27,7 @@ export function chatMenuGroupTitle(group: ChatMenuGroup): string {
 }
 
 export function chatMenuItemsForGroup(entries: ChatActionEntry[], group: ChatMenuGroup): ChatActionEntry[] {
-  return entries.filter((item: ChatActionEntry) => (item.group || 'chat') === group);
+  return entries.filter((item: ChatActionEntry) => item.identity !== 'chat.actions.share' && (item.group || 'chat') === group);
 }
 
 export function sessionActionsChooserHeights(
@@ -90,13 +90,18 @@ export struct TitleSessionActionsMenu {
 
   build() {
     Menu() {
+      ForEach(this.actions.filter((item: ChatActionEntry) => item.identity === 'chat.actions.share'), (share: ChatActionEntry) => {
+        MenuItem({ content: share.title, symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.share')) })
+          .constraintSize({ minHeight: Tokens.touch }).onClick(() => share.action()).id('chat.actions.share')
+      }, (share: ChatActionEntry) => String(this.revision) + ':' + share.title)
       ForEach(CHAT_MENU_GROUPS, (group: ChatMenuGroup) => {
         if (chatMenuItemsForGroup(this.actions, group).length > 0) {
           MenuItemGroup({ header: (): void => this.chatMenuGroupHeader(group) }) {
             ForEach(chatMenuItemsForGroup(this.actions, group), (item: ChatActionEntry) => {
               MenuItem({ content: item.title, symbolStartIcon: item.symbol ? new SymbolGlyphModifier(item.symbol) : undefined })
                 .constraintSize({ minHeight: Tokens.touch }).onClick(() => item.action()).id(item.identity || '')
-            }, (item: ChatActionEntry, index: number) => String(this.revision) + ':' + group + ':' + String(index) + ':' + (item.identity || ''))
+            }, (item: ChatActionEntry, index: number) => String(this.revision) + ':' + group + ':' + String(index) +
+              ':' + (item.identity || '') + ':' + item.title + ':' + String(item.symbol?.id))
           }
         }
       }, (group: ChatMenuGroup) => String(this.revision) + ':' + group)

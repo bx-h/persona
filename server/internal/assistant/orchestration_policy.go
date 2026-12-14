@@ -27,7 +27,6 @@ const (
 	orchestrationPolicyKey  = settings.OrchestrationPolicyKey
 	maxReworkRoundsKey      = "assistant.max_rework_rounds"
 	orchestrationGuided     = settings.OrchestrationGuided
-	orchestrationModelLed   = settings.OrchestrationModelLed
 	orchestrationAutonomous = settings.OrchestrationAutonomous
 
 	supervisorBacklogLimit = 5
@@ -62,6 +61,37 @@ func (v Settings) modelLedOn() bool {
 
 func (v Settings) autonomousOn() bool {
 	return settings.IsAutonomousOrchestration(v.OrchestrationPolicy)
+}
+
+// retireModelLedPolicy moves a stored model_led to guided once on start (settings.RetireStoredModelLed, audited when
+// the store keeps the decision history), under the settings write lock so no change is lost. Reads never depend on it:
+// a model_led it could not rewrite already reads as guided.
+func (s *Service) retireModelLedPolicy(ctx context.Context) {
+	st := s.store()
+	if st == nil {
+		return
+	}
+	b := &s.prefs
+	b.change.Lock()
+	defer b.change.Unlock()
+	moved, err := settings.RetireStoredModelLed(ctx, st, settingsKey, func() string { return "ix_" + randomHex(6) }, s.logf)
+	if err != nil {
+		s.logf("assistant: settings: retiring model_led: %v", err)
+	}
+	if !moved || err != nil {
+		return
+	}
+	b.profile.Invalidate(nil)
+	b.modelLedRetired.Store(true)
+	s.logf("assistant: settings: orchestration_policy model_led was retired; it is guided now")
+}
+
+// modelLedRetiredNotice is settings.NoticeModelLedRetired once this manager has moved a stored model_led to guided.
+func (s *Service) modelLedRetiredNotice() string {
+	if s.prefs.modelLedRetired.Load() {
+		return settings.NoticeModelLedRetired
+	}
+	return ""
 }
 
 func (s *Service) modelLedOrchestration(ctx context.Context) bool {
@@ -110,6 +140,31 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string)
 	}
 	canon := s.canonical(machine)
 	cc := autonomy.NewCallerContext(policy, canon, session).WithWebBundleReview(extwire.IsWebBundleReviewSession(session))
+	restrictions := s.callerRestrictions(ctx, canon, session)
+	isMain := eff.Main != "" && eff.Main == session && s.sameMachine(canon, eff.mainRouteMachine())
+	isLeader := s.isLeader(ctx, session) && s.validateSupervisorLead(ctx, session) == nil
+	if isLeader {
+		lead := s.directionMachine(ctx, eff, session)
+		isLeader = lead == "" || s.sameMachine(canon, lead)
+	}
+	isBg := s.isBackgroundCallerOn(ctx, canon, session)
+	supervised, sched, owner, trustErr, originErr := false, false, false, false, false
+	if !isMain && !isLeader && !isBg {
+		if supervised, trustErr = s.trustedSupervisedTaskChain(ctx, eff, canon, session); !supervised && !trustErr {
+			owner, sched, originErr = s.autonomyOriginRole(ctx, canon, session)
+		}
+	}
+	cc = cc.WithTrustVerificationError(restrictions.failed || trustErr || originErr)
+	return autonomy.EvaluateCaller(cc.WithGuest(restrictions.guest).WithExternalWatchWake(restrictions.waking).
+		WithExternalOrigin(restrictions.external).WithExternalDataTurn(restrictions.tainted).
+		WithRoles(isMain, isLeader, isBg, supervised).WithTrustedSchedule(sched).WithOwnerConversation(owner))
+}
+
+type callerRestrictions struct {
+	guest, waking, external, tainted, failed bool
+}
+
+func (s *Service) callerRestrictions(ctx context.Context, canon, session string) callerRestrictions {
 	_, guest, guestErr := s.guestOf(ctx, canon, session)
 	isGuest := guest || s.isRoom(session)
 	if sess, ok := s.nodeSession(canon, session); !isGuest && ok {
@@ -125,21 +180,8 @@ func (s *Service) autonomousCaller(ctx context.Context, machine, session string)
 		s.isPageRoutineConversation(ctx, canon, session)
 	extDataTurn := meetingRunning || s.meetingTurnNow(canon, session) || s.justMeNow(canon, session) ||
 		autonomy.IsExternalDataTurnContext(ctx) || s.autonomyEngine().HasExternalDataTurn(canon, session, time.Now())
-	isMain := eff.Main != "" && eff.Main == session && s.sameMachine(canon, eff.mainRouteMachine())
-	isLeader := s.isLeader(ctx, session) && s.validateSupervisorLead(ctx, session) == nil
-	if isLeader {
-		lead := s.directionMachine(ctx, eff, session)
-		isLeader = lead == "" || s.sameMachine(canon, lead)
-	}
-	isBg := s.isBackgroundCallerOn(ctx, canon, session)
-	supervised, sched, owner, trustErr, originErr := false, false, false, false, false
-	if !isMain && !isLeader && !isBg {
-		if supervised, trustErr = s.trustedSupervisedTaskChain(ctx, eff, canon, session); !supervised && !trustErr {
-			owner, sched, originErr = s.autonomyOriginRole(ctx, canon, session)
-		}
-	}
-	cc = cc.WithTrustVerificationError(guestErr != nil || meetingErr != nil || inboxErr != nil || trustErr || originErr)
-	return autonomy.EvaluateCaller(cc.WithGuest(isGuest).WithExternalWatchWake(waking).WithExternalOrigin(extOrigin).WithExternalDataTurn(extDataTurn).WithRoles(isMain, isLeader, isBg, supervised).WithTrustedSchedule(sched).WithOwnerConversation(owner))
+	return callerRestrictions{guest: isGuest, waking: waking, external: extOrigin, tainted: extDataTurn,
+		failed: guestErr != nil || meetingErr != nil || inboxErr != nil}
 }
 
 // autonomyOriginRole: session on machine is, as the origin book noted at its start (never a backfill's guess, no
@@ -232,7 +274,7 @@ func (s *Service) tryAutonomousAgentCard(ctx context.Context, ix proto.Interacti
 }
 
 func (s *Service) tryAutonomousPhoneWrite(ctx context.Context, machine, session, name string, args json.RawMessage) (*autonomyPlanAudit, bool) {
-	if !autonomy.IsPhoneWriteTool(name) {
+	if !autonomy.IsPhoneWriteTool(name) || s.isRoom(session) {
 		return nil, false
 	}
 	caller := s.autonomousCaller(ctx, machine, session)
@@ -425,26 +467,33 @@ func (s *Service) autonomyRollbackHooks() autonomy.RollbackHooks {
 	)
 }
 
+// setOrchestrationPolicy is assistant.orchestration_policy's persona_settings write. A write of the retired model_led
+// is not an error: it is stored as guided, and its card and result say so (settings.ModelLedRetiredToolNote).
 func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	policy, err := settings.ValidateOrchestrationPolicyToolWrite(raw)
 	if err != nil {
 		return nil, err
 	}
+	note, cardNote := "", func(i18n.Lang) string { return "" }
+	if settings.OrchestrationPolicyNotice(raw) != "" {
+		note = settings.ModelLedRetiredToolNote
+		cardNote = func(l i18n.Lang) string { return i18n.T(l, "assistant-settings_tool.model_led_retired_note") }
+	}
 	before := orchestrationPolicyOf(s.settings(ctx))
 	if policy == before {
-		return &ownChange{summary: orchestrationPolicyKey + " is unchanged"}, nil
+		return &ownChange{summary: orchestrationPolicyKey + " is unchanged" + note}, nil
 	}
 	if s.store() == nil {
 		return nil, fmt.Errorf("no database on this manager")
 	}
 	return &ownChange{
-		cardText: func(l i18n.Lang) string { return settings.OrchestrationPolicyCardText(l, before, policy) },
+		cardText: func(l i18n.Lang) string { return settings.OrchestrationPolicyCardText(l, before, policy) + cardNote(l) },
 		apply: func(ctx context.Context) (string, error) {
 			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return settings.OrchestrationPolicyAppliedSummary(policy), nil
+			return settings.OrchestrationPolicyAppliedSummary(policy) + note, nil
 		},
 	}, nil
 }
@@ -495,6 +544,12 @@ func (s *Service) setMaxReworkRounds(ctx context.Context, raw json.RawMessage) (
 
 func prioritizeOwnerRequestsOf(v Settings) bool {
 	return v.PrioritizeOwnerRequests != nil && *v.PrioritizeOwnerRequests
+}
+
+// coveredByTaskOn reports whether the opt-in covered-by relation (#31238) is enabled. Nil/false keeps the historical
+// follow-up and internal-date-park behavior exactly.
+func coveredByTaskOn(v Settings) bool {
+	return v.CoveredByTask != nil && *v.CoveredByTask
 }
 
 func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string) bool {

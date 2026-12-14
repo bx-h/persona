@@ -35,12 +35,25 @@ final class HubLink: Identifiable {
     static var placementScope: AppleUIPlacementScope { UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone }
 
     @ObservationIgnored lazy var uiPlacements = UIPlacementReader(
-        scope: Self.placementScope, region: ConversationHeaderPlacement.region
+        scope: Self.placementScope, region: ConversationHeaderPlacement.region,
+        additionalRegions: [MessageFooterPlacement.region, ComposerActionPlacement.region,
+                            MessageProcessBlock.registration(on: Self.placementScope)]
+            + (Self.placementScope == .iPhone ? [PhoneTabPlacement.region] : [])
+            + SecondaryPlacementRegion.registrations(on: Self.placementScope)
     )
     private var placementsCredential: String?
 
     var uiPlacementProjection: UIPlacementProjection? {
         placementsCredential == config.token ? uiPlacements.projection : nil
+    }
+
+    func uiPlacementProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
+        guard placementsCredential == config.token else { return nil }
+        return uiPlacements.currentProjection(in: region)
+    }
+
+    var messageProcessProjection: UIPlacementProjection? {
+        placementsCredential == config.token ? uiPlacements.projection(in: MessageProcessBlock.regionID) : nil
     }
 
     var uiPlacementEditor: UIPlacementReader? {
@@ -56,11 +69,9 @@ final class HubLink: Identifiable {
         }
         // Bind edits to the authenticated route that supplied the owner and revision.
         let client = placementAPI
-        uiPlacements.hello(
-            UIPlacementHello(features: hello.features, owner: hello.readOnly ? nil : hello.uiPlacementsOwner),
-            write: { try await client.requestUIPlacements($0) }
-        ) {
-            try await client.requestUIPlacements()
+        let placements = UIPlacementHello(features: hello.features, owner: hello.readOnly ? nil : hello.uiPlacementsOwner)
+        uiPlacements.hello(placements, write: { try await client.requestUIPlacements($0, hello: placements) }) {
+            try await client.requestUIPlacements(hello: placements)
         }
     }
 
@@ -86,6 +97,7 @@ final class HubLink: Identifiable {
         questionReads = pairings.isEmpty ? nil : ChatQuestionReads { [weak self] in self?.api }
     }
     #endif
+    var assistantModelPanels = AssistantModelPanelStore()
     /// Where requests go when the socket has not picked a hub yet: the group's first hub.
     @ObservationIgnored var fallback: ServerConfig
     @ObservationIgnored let snapshotRefresh = CoalescedRefresh()
@@ -132,6 +144,11 @@ final class HubLink: Identifiable {
         c.sessionsPageCounts = features.contains("sessions_page_counts")
         c.sessionsHierarchy = features.contains(ChildSessions.feature)
         c.sessionsCrossMachineHierarchy = features.contains(ChildSessions.crossMachineFeature)
+        c.onIncompatibility = { [weak live] compat, message in
+            Task { @MainActor in
+                live?.reportHTTPIncompatibility(compat, message: message)
+            }
+        }
         #if DEBUG
         c.transport = transportForTests
         #endif
@@ -205,10 +222,13 @@ final class HubLink: Identifiable {
 
 #if os(iOS)
 extension APIClient {
-    func requestUIPlacements(_ patch: UIPlacementPatch? = nil, privateManager: UIPlacementManagerID? = nil) async throws -> Data {
+    func requestUIPlacements(_ patch: UIPlacementPatch? = nil, hello: UIPlacementHello? = nil,
+                             privateManager: UIPlacementManagerID? = nil) async throws -> Data {
         do {
             let path = try privateManager.map(UIPlacementHello.privatePath) ?? UIPlacementHello.path
-            return try await request(patch == nil ? "GET" : "PATCH", path, body: patch, followRedirects: false)
+            let view = privateManager == nil ? hello?.publicView : nil
+            return try await request(patch == nil ? "GET" : "PATCH", path, query: view.map { ["view": $0] } ?? [:],
+                                     body: patch, followRedirects: false)
         } catch let error as APIError {
             throw UIPlacementReader.HTTPFailure(status: error.status, code: error.code)
         }

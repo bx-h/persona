@@ -266,7 +266,7 @@ func (b *relayBook) frontLocked(to string, i int) {
 // owner-turn gate (#6394): from now until the round is seen over, nothing of the queue goes into that conversation.
 // A gate already armed keeps its working mark, since the owner may have spoken into a round already running (the
 // interject case), and the new message refreshes the safety limits.
-func (b *relayBook) ownerSpokeLocked(id string, now time.Time) {
+func (b *relayBook) ownerSpokeLocked(id string, now time.Time, clientMsgID ...string) {
 	if b.st.Spoke == nil {
 		b.st.Spoke = map[string]time.Time{}
 	}
@@ -276,6 +276,7 @@ func (b *relayBook) ownerSpokeLocked(id string, now time.Time) {
 	}
 	turn := b.ownerTurns[id]
 	turn.at = now.UTC()
+	turn.clientMsgID = cmp.Or(clientMsgID...)
 	turn.workingSinceInput = false
 	turn.agyStatusUnknown = false
 	b.ownerTurns[id] = turn
@@ -1049,8 +1050,8 @@ func (s *Service) drainIfIdle(ctx context.Context, machine, id string) {
 func (s *Service) recordSetupFailureLocked(machine, id string, err error, now time.Time) (time.Duration, func(context.Context)) {
 	code, _ := relayErrCode(err)
 	b := &s.relays
-	wait := b.setup.Record(id, machine, code, relayRetryGap, relaySetupBackoffMax, now)
-	if !s.relayLocked(context.Background()) {
+	wait := b.setup.Record(id, machine, code, relayRetryGap, supervisequeue.SetupBackoffMaxFor(code, relaySetupBackoffMax), now)
+	if !supervisequeue.SetupNoticeDue(code, b.setup.Fails(id)) || !s.relayLocked(context.Background()) {
 		return wait, nil
 	}
 	next, newly := supervisequeue.MarkSetupNotice(b.st.SetupNotified, id, code)
@@ -1300,7 +1301,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 	}
 	threshold := time.Duration(mins) * time.Minute
 	type alertItem struct {
-		to, from, excerpt               string
+		to, from, excerpt, attemptWait  string
 		idx, pos, total                 int
 		queuedAt                        time.Time
 		waited                          time.Duration
@@ -1327,7 +1328,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 			}
 			m.QueueAlerted = true
 			alerts = append(alerts, alertItem{
-				to: to, from: m.From, excerpt: clip(oneLine(m.Text), 120),
+				to: to, from: m.From, excerpt: clip(oneLine(m.Text), 120), attemptWait: m.attemptWaitKey(),
 				idx: j, pos: j + 1, total: len(q), queuedAt: m.queuedSince(), waited: now.Sub(m.queuedSince()),
 				ownerTurn: ownerTurn, ownerPres: ownerPres, rateLimit: m.Due.After(now),
 			})
@@ -1362,7 +1363,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 		}
 		text := supervisequeue.RenderRelayQueueTimeout(
 			lang, promptLang, loc, a.to, name, a.excerpt, a.queuedAt, a.waited,
-			running, starting, a.ownerTurn, a.ownerPres, a.rateLimit, offline, a.pos, a.total,
+			running, starting, a.ownerTurn, a.ownerPres, a.rateLimit, offline, a.pos, a.total, a.attemptWait,
 		)
 		s.relayOrQueue(ctx, a.from, relayMsg{From: a.to, FromTitle: name, Tool: relaypriority.RelayAlertTool, Text: text, At: now.UTC()})
 	}

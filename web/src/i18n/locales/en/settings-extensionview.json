@@ -21,5 +21,9 @@
   "upload_failed": "Couldn't upload: {error}",
   "uploading": "Uploading {name}… {percent}%",
   "upload_too_many_one": "Choose at most {count} file",
-  "upload_too_many_other": "Choose at most {count} files"
+  "upload_too_many_other": "Choose at most {count} files",
+  "copied_label": "Copied {label}",
+  "copied_clear": "Copied · Clears in {seconds}s if unchanged",
+  "copied_label_clear": "Copied {label} · Clears in {seconds}s if unchanged",
+  "sheet_default_title": "Details"
 }

@@ -21,6 +21,10 @@ export interface ConversationMenuDeps {
   refresh: () => Promise<unknown>;
   /** Makes the conversation a direction leader or ends it, on the hub for every device. */
   lead: (s: Session, on: boolean) => Promise<unknown>;
+  /** Pins or unpins an ordinary conversation on the hub for every device (#31269). */
+  pin?: (s: Session, on: boolean) => Promise<unknown>;
+  /** Atomically ends a real direction and pins the conversation (#31269). */
+  endAndPin?: (s: Session) => Promise<unknown>;
   /** Compacts the conversation's context on the hub. */
   compact?: (s: Session) => Promise<unknown>;
   /** Clears the main conversation's context in place on the hub. */
@@ -69,7 +73,9 @@ async function undoArchive(s: Session, title: string, deps: ConversationMenuDeps
 /** Archive is the same reversible action in a sidebar row and the open conversation's title menu (#6565). */
 export function conversationArchiveItem(s: Session, deps: ConversationMenuDeps = conversationMenuDeps): MenuItem {
   const title = sessionTitle(s);
-  return {
+  return (
+    // ui-placement-ok: rendered through projected sidebar-conversation-menu and chat-header placements
+    {
     key: "archive",
     label: t("conversation-menu.archive"),
     icon: "archive",
@@ -87,12 +93,15 @@ export function conversationArchiveItem(s: Session, deps: ConversationMenuDeps =
       }
       reread(deps);
     },
-  };
+  });
 }
 
 export interface ConversationMenuOptions {
   main: boolean;
   leader?: boolean;
+  pinned?: boolean;
+  canPin?: boolean;
+  canConvertToPin?: boolean;
   builtIn?: boolean;
   canDelete?: boolean;
   onDelete?: () => void;
@@ -116,7 +125,9 @@ export function assistantContextItems(
   const clearMainAction = deps.clearMain ?? conversationMenuDeps.clearMain!;
   return [
     ...(o.canCompact
-      ? [{
+      ? [
+          // ui-placement-ok: projected through core/navigation.conversation-compact in sidebar menu
+          {
           key: "compact",
           label: compacting ? t("assistant-assistantchat.compacting") : t("assistant-assistantchat.compact"),
           icon: "layers" as const,
@@ -131,7 +142,9 @@ export function assistantContextItems(
         }]
       : []),
     ...(o.canClearMain
-      ? [{
+      ? [
+          // ui-placement-ok: projected through core/navigation.conversation-clear in sidebar menu
+          {
           key: "clear",
           label: t("assistant-assistantchat.clear"),
           icon: "retry" as const,
@@ -140,7 +153,9 @@ export function assistantContextItems(
         }]
       : []),
     ...(o.canNewMain && o.onNewMain
-      ? [{
+      ? [
+          // ui-placement-ok: projected through core/navigation.conversation-new-main in sidebar menu
+          {
           key: "newmain",
           label: t("assistant-assistantchat.new_main_ellipsis"),
           icon: "compose" as const,
