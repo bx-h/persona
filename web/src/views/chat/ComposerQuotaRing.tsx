@@ -71,7 +71,7 @@ function QuotaDisclosure({ accounts, active, tightest }: { accounts: UsageAccoun
     <>
       <button type="button" ref={anchorRef} aria-haspopup="dialog" aria-expanded={!!open}
         aria-label={t("usage.remaining_label", { name: active.name, percent: percent(remaining) })}
-        className={cx("touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-1.5 text-xs tabular-nums hover:bg-hover", open && "bg-hover", TONE_TEXT[tone])}
+        className={cx("touch-hit inline-flex h-7 w-16 shrink-0 items-center justify-center gap-1 rounded-full text-xs tabular-nums hover:bg-hover", open && "bg-hover", TONE_TEXT[tone])}
         onPointerEnter={pop.enter} onPointerLeave={pop.leave} onClick={toggleExpanded}>
         <svg viewBox="0 0 22 22" className="size-5 -rotate-90" fill="none" strokeWidth="3" aria-hidden="true">
           <circle cx="11" cy="11" r="9" stroke={remaining === 0 ? "currentColor" : "var(--line-strong)"} />

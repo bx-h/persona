@@ -6,6 +6,7 @@ import { HOVER_OPEN_MS } from "../../ui/useHoverPopover";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as usage from "../../lib/usage-windows";
 import { ComposerQuotaRing } from "./ComposerQuotaRing";
+import { LazyComposerQuotaRing } from "./LazyComposerQuotaRing";
 
 function account(provider: string, name: string, short: number, weekly: number): usage.UsageAccount {
   const resets_at = new Date(Date.now() + 600_000).toISOString();
@@ -47,6 +48,14 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("shows the selected account after the lazy composer ring loads", async () => {
+  act(() => root.render(<LazyComposerQuotaRing machineId="desktop" selection={{ engine: "codex", provider: "codex" }} />));
+  expect(host.querySelector("button")).toBeNull();
+  expect(host.querySelector('[aria-hidden="true"]')).not.toBeNull();
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(button().textContent).toBe("8%");
 });
 
 it("switches between selected accounts including two launchers on one machine", () => {
