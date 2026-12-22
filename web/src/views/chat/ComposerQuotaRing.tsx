@@ -3,11 +3,13 @@ import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { antigravityPoolFamily, localSubscriptionAccount } from "../../lib/panel-quotas";
 import type { PillSetup } from "../../lib/session-models";
+import { useUsageAlertAt } from "../../lib/sidebar-usage";
 import { useStore } from "../../lib/store";
-import { liveAccounts, remainingPercent, resetLabel, useUsageWindows, type UsageAccount, type UsageWindow } from "../../lib/usage-windows";
+import { liveAccounts, protectReserve, remainingPercent, remainingTone, resetLabel, useUsageWindows, type UsageAccount, type UsageWindow } from "../../lib/usage-windows";
 import { cx } from "../../ui/atoms";
 import { placeBeside } from "../../ui/place-beside";
 import { useHoverPopover } from "../../ui/useHoverPopover";
+import { TONE_TEXT } from "../UsageBars";
 
 function applicableWindows(account: UsageAccount, model?: string) {
   const plan = account.windows.filter((w) => !w.model);
@@ -18,9 +20,10 @@ function applicableWindows(account: UsageAccount, model?: string) {
   return family ? account.windows.filter((w) => antigravityPoolFamily(w.model) === family) : [];
 }
 
-function tone(value: number) {
-  if (value === 0) return "text-red";
-  return value < 20 ? "text-orange" : "text-green";
+function windowReading(window: UsageWindow, alertAt: number) {
+  const remaining = remainingPercent(window.used_percent);
+  const tone = remainingTone(remaining, protectReserve(window.protect_percent) ?? 0, alertAt);
+  return { remaining, tone };
 }
 
 function percent(value: number) {
@@ -36,11 +39,13 @@ export function ComposerQuotaRing({ machineId, selection }: { machineId: string;
   if (bindings?.length && !bindings.includes(selection.provider)) return null;
   const windows = applicableWindows(account, selection.model);
   if (!windows.length) return null;
-  const remaining = Math.min(...windows.map((w) => remainingPercent(w.used_percent)));
-  return <QuotaDisclosure accounts={accounts} active={account} remaining={remaining} />;
+  const tightest = windows.reduce((best, w) => w.used_percent > best.used_percent ? w : best);
+  return <QuotaDisclosure accounts={accounts} active={account} tightest={tightest} />;
 }
 
-function QuotaDisclosure({ accounts, active, remaining }: { accounts: UsageAccount[]; active: UsageAccount; remaining: number }) {
+function QuotaDisclosure({ accounts, active, tightest }: { accounts: UsageAccount[]; active: UsageAccount; tightest: UsageWindow }) {
+  const alertAt = useUsageAlertAt();
+  const { remaining, tone } = windowReading(tightest, alertAt);
   const pop = useHoverPopover();
   const toggleExpanded = pop.toggle;
   const { open, byKeyboard, anchorRef, popRef } = pop;
@@ -66,13 +71,13 @@ function QuotaDisclosure({ accounts, active, remaining }: { accounts: UsageAccou
     <>
       <button type="button" ref={anchorRef} aria-haspopup="dialog" aria-expanded={!!open}
         aria-label={t("usage.remaining_label", { name: active.name, percent: percent(remaining) })}
-        className={cx("touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-1.5 text-xs tabular-nums hover:bg-hover", open && "bg-hover", tone(remaining))}
+        className={cx("touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-1.5 text-xs tabular-nums hover:bg-hover", open && "bg-hover", TONE_TEXT[tone])}
         onPointerEnter={pop.enter} onPointerLeave={pop.leave} onClick={toggleExpanded}>
         <svg viewBox="0 0 22 22" className="size-5 -rotate-90" fill="none" strokeWidth="3" aria-hidden="true">
           <circle cx="11" cy="11" r="9" stroke={remaining === 0 ? "currentColor" : "var(--line-strong)"} />
           {remaining > 0 && <circle cx="11" cy="11" r="9" stroke="currentColor" strokeLinecap="round" pathLength="100" strokeDasharray={`${remaining} 100`} />}
         </svg>
-        <span className={remaining >= 20 ? "text-ink-2" : undefined}>{percent(remaining)}</span>
+        <span className={tone === "green" ? "text-ink-2" : undefined}>{percent(remaining)}</span>
       </button>
       {open && createPortal(
         <div role="dialog" aria-label={t("usage.remaining_quota")} tabIndex={-1} ref={popRef}
@@ -83,7 +88,7 @@ function QuotaDisclosure({ accounts, active, remaining }: { accounts: UsageAccou
             <section key={account.id} aria-current={account === active}
               className={cx("space-y-1 rounded-control px-2 py-1.5", account === active && "bg-green/5 ring-1 ring-green/40")}>
               <div className="break-words font-medium">{account.name} {account.account_label} {account.stale && t("usage.stale_title")}</div>
-              {account.windows.map((w) => <WindowRow key={[w.model, w.label, w.window_minutes, w.group].join(":")} window={w} />)}
+              {account.windows.map((w) => <WindowRow key={[w.model, w.label, w.window_minutes, w.group].join(":")} window={w} alertAt={alertAt} />)}
             </section>
           ))}
         </div>, document.body)}
@@ -91,15 +96,15 @@ function QuotaDisclosure({ accounts, active, remaining }: { accounts: UsageAccou
   );
 }
 
-function WindowRow({ window: w }: { window: UsageWindow }) {
-  const remaining = remainingPercent(w.used_percent);
+function WindowRow({ window: w, alertAt }: { window: UsageWindow; alertAt: number }) {
+  const { remaining, tone } = windowReading(w, alertAt);
   return (
     <div className="flex items-center gap-2 text-submeta text-ink-2">
       <span className="w-1/4 break-words">{w.title || [w.model, w.label].filter(Boolean).join(" ")}</span>
       <span className="h-1.5 flex-1 rounded-full bg-hover">
-        <span className={cx("block h-full rounded-full bg-current", tone(remaining))} style={{ width: `${remaining}%` }} />
+        <span className={cx("block h-full rounded-full bg-current", TONE_TEXT[tone])} style={{ width: `${remaining}%` }} />
       </span>
-      <span className={cx("w-10 text-right tabular-nums", remaining < 20 && tone(remaining))}>{percent(remaining)}</span>
+      <span className={cx("w-10 text-right tabular-nums", tone !== "green" && TONE_TEXT[tone])}>{percent(remaining)}</span>
       <span className="w-1/3 text-right">{resetLabel(w.resets_at)}</span>
     </div>
   );
