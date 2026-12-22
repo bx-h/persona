@@ -494,6 +494,8 @@ For every component: use the design-system one, not a lookalike. Counts are appr
 
 ### 3.1 Composer
 
+For people checking subscription limits while composing in Assistant or Agents, the web and iPhone model control shows a ring with the lowest remaining percentage across the selected account’s applicable windows. Below 20% it turns orange and at zero it turns red. Hover or click on web, or tap on iPhone, to see accounts and reset times. Hide the ring when the selection has no unambiguous reading.
+
 The web model panel's current Codex row keeps the session's recorded thinking effort, independently of whether it can
 change the model. When only effort can change, tapping the row opens its existing setup flyout instead of presenting
 a grey, inert choice. Unsupported effort has a visible reason (offline, read-only, parent-controlled, terminal-only,
