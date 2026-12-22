@@ -51,10 +51,10 @@ afterEach(() => {
 });
 
 it("shows the selected account after the lazy composer ring loads", async () => {
-  act(() => root.render(<LazyComposerQuotaRing machineId="desktop" selection={{ engine: "codex", provider: "codex" }} />));
+  const rendering = act(() => root.render(<LazyComposerQuotaRing machineId="desktop" selection={{ engine: "codex", provider: "codex" }} />));
   expect(host.querySelector("button")).toBeNull();
   expect(host.querySelector('[aria-hidden="true"]')).not.toBeNull();
-  await act(async () => { await vi.dynamicImportSettled(); });
+  await rendering;
   expect(button().textContent).toBe("8%");
 });
 
