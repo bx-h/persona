@@ -268,13 +268,12 @@ func TestScheduledClaudeHeadless(t *testing.T) {
 			chat.Write(summary)
 			f.host.setItems(chat.Page(TaskStateTurns)...)
 			f.base.SetSessions("mac", done)
-			time.Sleep(8 * f.component.TurnPoll())
-			synctest.Wait()
 			select {
 			case <-f.watched:
-			default:
+			case <-time.After(8 * f.component.TurnPoll()):
 				t.Fatal("watch still open")
 			}
+			synctest.Wait()
 			phase := f.component.sched.Runs[0].Phase
 			if note := f.note(); phase != assistantwire.ScheduleSucceeded || note == nil || note.Revision != 1 || note.Text != "cursor-2" {
 				t.Fatalf("phase=%s state=%+v, want succeeded and cursor-2 at revision 1", phase, note)
