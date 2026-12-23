@@ -6,6 +6,7 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
+import { AssistantTimezone } from "./AssistantTimezone";
 import { settingsHref } from "./nav";
 import { integrationHref } from "../../lib/settings-href";
 import { githubAuthSettingsHref } from "../../lib/delivery-verification";
@@ -74,6 +75,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   launcher?: string;
   cwd?: string;
   timezone?: string;
+  timezone_picked?: boolean;
   /** Effective legacy values, still persisted by the hub; their defaults are true, 55, 24 and true. */
   cache_keepalive?: boolean;
   cache_keepalive_minutes?: number;
@@ -1748,7 +1750,8 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <Row label={t("settings-assistantsettings.cwd")} mono anchor="runs-on-cwd">
           <span className="max-w-[300px] truncate" title={info?.cwd}>{info?.cwd || "~/.persona/assistant"}</span>
         </Row>
-        {info?.timezone && <Row label={t("settings-assistantsettings.timezone")}>{info.timezone}</Row>}
+        {info && <AssistantTimezone manager={manager} profile={info} scopedApi={scopedApi}
+          onSaved={(zone) => setInfo((current) => current && { ...current, ...zone })} />}
       </Group>
 
       </SettingsChapter>

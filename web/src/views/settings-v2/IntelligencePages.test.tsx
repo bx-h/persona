@@ -18,6 +18,8 @@ vi.hoisted(() => {
 });
 
 import { initI18n, t } from "../../i18n";
+import { setToken } from "../../lib/api";
+import { syncBrowserTimezone } from "../../lib/user-timezone";
 import { loadPages } from "../../lib/lazy-page";
 import { setRosterDefault } from "../../lib/manager-choice";
 import { DEFAULT_MEMORY_QUALITY_SETTINGS } from "../../lib/memory-quality";
@@ -171,8 +173,8 @@ async function renderSettings(path = "/settings?tab=knowledge") {
   await flush(12);
 }
 
-function installHubFetch() {
-  let assistantState = { ...SAMPLE_ASSISTANT };
+function installHubFetch(beforeSave?: () => Promise<Response | undefined>) {
+  let assistantState = { ...SAMPLE_ASSISTANT, timezone_picked: false };
   let qualitySettings = { ...DEFAULT_MEMORY_QUALITY_SETTINGS };
   let kbSelection = structuredClone(SAMPLE_KB_SELECTION);
   const requests: { method: string; path: string; body?: unknown }[] = [];
@@ -196,6 +198,9 @@ function installHubFetch() {
       return json(assistantState);
     }
     if (url.pathname.endsWith("/assistant") && method === "PUT") {
+      const failure = await beforeSave?.();
+      if (failure) return failure;
+      if (assistantState.timezone_picked && body.timezone && body.timezone_picked === undefined) return json(assistantState);
       assistantState = { ...assistantState, ...(body as Record<string, unknown>) };
       return json(assistantState);
     }
@@ -301,6 +306,89 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await initI18n("zh-Hans");
+});
+
+describe("Assistant time zone", () => {
+  const previousAssistant = getState().assistant;
+  afterEach(() => {
+    Object.assign(getState(), { assistant: previousAssistant });
+    setToken("");
+  });
+
+  const trigger = () => host.querySelector<HTMLButtonElement>('[data-settings-row="assistant-timezone"] button')!;
+  async function openSettings() {
+    history.replaceState(null, "", "/settings?tab=assistant");
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+    await flush();
+    expect(trigger()).toBeTruthy();
+  }
+
+  async function choose(label: string) {
+    await act(async () => trigger().click());
+    const options = document.querySelectorAll<HTMLElement>('[role="option"]');
+    const option = [...options].find((item) => item.textContent?.includes(label));
+    expect(option).toBeTruthy();
+    await act(async () => option!.click());
+  }
+
+  it("keeps Shanghai on reopening in New York and follows the browser again on request", async () => {
+    const { requests } = installHubFetch();
+    setToken("test-session");
+    Object.assign(getState(), { assistant: { manager: "assistant", conversations: [] } });
+    await openSettings();
+    await choose("Asia/Shanghai");
+    expect(trigger().textContent).toContain("UTC+08:00");
+    expect(getState().assistant?.timezone).toBe("Asia/Shanghai");
+    await act(async () => root.render(null));
+    const original = Intl.DateTimeFormat.prototype.resolvedOptions;
+    vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockImplementation(function (this: Intl.DateTimeFormat) {
+      return { ...original.call(this), timeZone: "America/New_York" };
+    });
+    await syncBrowserTimezone();
+    await openSettings();
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+    expect(trigger().textContent).not.toContain("Follow device");
+    await choose("Follow device");
+    expect(trigger().textContent).toContain("Follow device");
+    expect(host.textContent).toContain("America/New_York");
+    expect(getState().assistant?.timezone).toBe("America/New_York");
+    expect(requests.filter(r => r.method === "PUT" && r.path.endsWith("/assistant")).map(r => r.body)).toEqual([
+      { timezone: "Asia/Shanghai", timezone_picked: true },
+      { timezone: "America/New_York" },
+      { timezone: "America/New_York", timezone_picked: false },
+    ]);
+  });
+
+  it("restores the confirmed choice and shows an error on failure", async () => {
+    let offline = false;
+    installHubFetch(async () => offline ? json({ error: "offline" }, 500) : undefined);
+    await openSettings();
+    await choose("Asia/Shanghai");
+    offline = true;
+    await choose("Follow device");
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+    const alert = () => host.querySelector('[data-settings-group="runs-on"] [role="alert"]');
+    expect(alert()?.textContent).toContain(t("settings-assistantsettings.timezone_failed"));
+    offline = false;
+    await act(async () => alert()!.querySelector("button")!.click());
+    expect(trigger().textContent).toContain("Follow device");
+    expect(alert()).toBeNull();
+  });
+
+  it("shows the last selection immediately and serializes rapid changes", async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const { requests } = installHubFetch(async () => { await blocked; return undefined; });
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await choose("Europe/Paris");
+    expect(trigger().textContent).toContain("Europe/Paris");
+    const writes = () => requests.filter(r => r.method === "PUT" && r.path.endsWith("/assistant"));
+    expect(writes()).toHaveLength(1);
+    await act(async () => release());
+    expect(writes().at(-1)?.body).toEqual({ timezone: "Europe/Paris", timezone_picked: true });
+    expect(trigger().textContent).toContain("Europe/Paris");
+  });
 });
 
 describe("Settings v2 AssistantPage", () => {
