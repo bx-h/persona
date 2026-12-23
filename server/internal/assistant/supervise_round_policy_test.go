@@ -146,24 +146,14 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 					}
 				}
 			}
-			if bot {
-				settleService(t, s)
-				if got := f.noticesTo("conv1"); len(got) != 0 {
-					t.Fatalf("posted decision woke Main: %q", got)
-				}
-				return
+			settleService(t, s)
+			got := f.noticesTo("conv1")
+			if bot && len(got) != 0 {
+				t.Fatalf("posted decision woke Main: %q", got)
 			}
-			// Without a card the answer tells the background supervisor that the main conversation was told, and to
-			// push the decision with notify_user unless the hub's push went out: each answer's whole text is in
-			// testdata/prompts/tool_results/task_review.golden.
-			waitFor(t, "the main conversation's escalated entry", func() bool {
-				for _, n := range f.noticesTo("conv1") {
-					if strings.Contains(n, "signal="+sigEscalated) {
-						return true
-					}
-				}
-				return false
-			})
+			if !bot && !strings.Contains(strings.Join(got, "\n"), "signal="+sigEscalated) {
+				t.Fatalf("missing card did not wake Main: %q", got)
+			}
 		})
 	}
 }

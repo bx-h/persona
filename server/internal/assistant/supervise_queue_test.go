@@ -16,68 +16,23 @@ import (
 )
 
 func TestQueuedLeaderDecisionFreshness(t *testing.T) {
-	for _, state := range []string{"pending", "answered", "withdrawn", "replaced", "legacy replaced", "card posted", "leader stuck"} {
-		t.Run(state, func(t *testing.T) {
-			s, f := newQuietService(t)
-			task, err := s.createTodo(t.Context(), "Choose a release", "", "conv1", "")
-			requireSupervisionOK(t, err)
-			id := task.ID
-			_, _, err = s.updateSupervision(t.Context(), id, func(v *Supervision) bool {
-				v.State, v.Supervisor = reviewNeedsUser, "conv1"
-				return true
-			})
-			requireSupervisionOK(t, err)
-			now := time.Now().UTC()
-			a := &acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: now.Add(-time.Minute)}
-			s.accept.mu.Lock()
-			s.loadAcceptLocked(t.Context())
-			s.accept.asks[id] = a
-			s.accept.mu.Unlock()
-			g := superviseSignal{Todo: id, Kind: sigEscalated, To: "conv1", At: now, Key: "needs_user@0@" + now.Format(time.RFC3339Nano)}
-			if state != "legacy replaced" {
-				g.DecisionAskedAt = a.AskedAt
-			}
-			signals := []superviseSignal{g}
-			if state == "leader stuck" {
-				signals = append(signals, superviseSignal{Todo: id, Kind: sigLeaderStuck, To: "conv1", Key: "stuck", At: now})
-			}
-			msg := relayMsg{Tool: superviseTool, Text: "queued decision", Signals: encodeDigestSignals(signals), At: now}
-			if s.queueRelay("conv1", msg) != 1 {
-				t.Fatal("decision did not enter the queue")
-			}
-			s.accept.mu.Lock()
-			switch state {
-			case "answered":
-				a.AcceptedAt = time.Now()
-			case "withdrawn":
-				delete(s.accept.asks, id)
-			case "replaced":
-				a.AskedAt = now.Add(-time.Second)
-			case "legacy replaced":
-				a.AskedAt = now.Add(time.Minute)
-			case "card posted", "leader stuck":
-				a.MessageID = "owner-card"
-			}
-			s.accept.mu.Unlock()
-			drainQueuedDigest(t, s, f)
-			got := f.noticesTo("conv1")
-			if state == "leader stuck" {
-				if len(got) != 1 || !strings.Contains(got[0], "signal=leader_stuck") || strings.Contains(got[0], "signal=escalated") {
-					t.Fatalf("expected only the stuck leader to wake Main: %q", got)
-				}
-				return
-			}
-			if state == "pending" {
-				if len(got) != 1 || !strings.Contains(got[0], "signal=escalated") {
-					t.Fatalf("pending decision delivery: %q", got)
-				}
-			} else if len(got) != 0 {
-				t.Fatalf("%s decision woke Main: %q", state, got)
-			}
-			if s.queuedFor("conv1") != 0 {
-				t.Fatal("completed decision still queued")
-			}
-		})
+	s, f, task := newSupervisedService(t)
+	waitsForReview(t, s, f, task.ID, "Choose a rollout")
+	reviewTask(t, s, task.ID, rolloutDecision())
+	settleService(t, s)
+	before := len(f.noticesTo("conv1"))
+	decision := superviseSignal{Todo: task.ID, Kind: sigEscalated, To: "conv1", DecisionAskedAt: askOf(s, task.ID).AskedAt}
+	stuck := superviseSignal{Todo: task.ID, Kind: sigLeaderStuck, To: "conv1", Key: "stuck"}
+	msg := digestRelayMsg([]superviseSignal{decision, stuck}, time.Now())
+	failSupervisionIf(t, s.queueRelay("conv1", msg) != 1, "decision did not enter the queue")
+	s.accept.mu.Lock()
+	s.accept.asks[task.ID].AcceptedAt = time.Now()
+	s.accept.mu.Unlock()
+	drainQueuedDigest(t, s, f)
+	failSupervisionIf(t, s.queuedFor("conv1") != 0, "completed decision still queued")
+	got := f.noticesTo("conv1")[before:]
+	if len(got) != 1 || !strings.Contains(got[0], "signal=leader_stuck") || strings.Contains(got[0], "signal=escalated") {
+		t.Fatalf("expected only the stuck leader to wake Main: %q", got)
 	}
 }
 

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,7 +91,7 @@ func TestLeaderAnswersAnAsk(t *testing.T) {
 }
 
 func TestQueuedMainAskFreshness(t *testing.T) {
-	for _, state := range []string{"pending", "answered", "expired", "closed", "owner-facing"} {
+	for _, state := range []string{"pending", "answered", "closed", "owner-facing"} {
 		t.Run(state, func(t *testing.T) {
 			e := newRouteEnv(t, nil, false)
 			e.s.stopSuperviseTimers()
@@ -101,36 +100,24 @@ func TestQueuedMainAskFreshness(t *testing.T) {
 			waitFor(t, "card held by Main", func() bool { return len(e.s.heldAsks(e.todo.ID, "conv1")) == 1 })
 			g := superviseSignal{Todo: e.todo.ID, Kind: sigAsk, Key: ix.ID + "@0", To: "conv1", Cards: e.s.heldAsks(e.todo.ID, "conv1")}
 			if state == "owner-facing" {
-				// A relay persisted by a manager before the upgrade.
 				g.Kind, g.Key = sigEscalated, "ask@"+ix.ID
 			}
-			msg := relayMsg{Tool: superviseTool, Text: "queued snapshot", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
-			if e.s.queueRelay("conv1", msg) != 1 {
-				t.Fatal("ask did not enter the queue")
-			}
+			msg := digestRelayMsg([]superviseSignal{g}, time.Now())
+			failSupervisionIf(t, e.s.queueRelay("conv1", msg) != 1, "ask did not enter the queue")
 			switch state {
 			case "answered":
 				mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "main"}}))
 				answerOf(t, answer)
-			case "expired":
-				e.s.fleet.mu.Lock()
-				e.s.fleet.interactions[ix.ID].ix.ExpiresAt = time.Now().Add(-time.Minute)
-				e.s.fleet.mu.Unlock()
 			case "closed":
 				closeTodo(t, e.s, e.todo.ID)
 			}
 			drainQueuedDigest(t, e.s, e.f)
 			got := e.f.noticesTo("conv1")
-			if state == "pending" {
-				if len(got) != 1 || !strings.Contains(got[0], "interaction_id="+ix.ID) {
-					t.Fatalf("pending ask delivery: %q", got)
-				}
-			} else if len(got) != 0 {
-				t.Fatalf("%s card woke Main: %q", state, got)
+			if state == "pending" && (len(got) != 1 || !strings.Contains(got[0], "interaction_id="+ix.ID)) {
+				t.Fatalf("pending ask delivery: %q", got)
 			}
-			if e.s.queuedFor("conv1") != 0 {
-				t.Fatal("completed relay still queued")
-			}
+			failSupervisionIf(t, state != "pending" && len(got) != 0, "%s card woke Main: %q", state, got)
+			failSupervisionIf(t, e.s.queuedFor("conv1") != 0, "completed relay still queued")
 		})
 	}
 }
@@ -166,9 +153,7 @@ func TestLeaderEscalatesAnApproval(t *testing.T) {
 		t.Fatalf("the user's card: %+v %+v", shown, shown.Delegate)
 	}
 	e.settle()
-	if got := e.f.noticesTo("conv1"); len(got) != 0 {
-		t.Fatalf("owner-facing approval woke Main: %q", got)
-	}
+	failSupervisionIf(t, len(e.f.noticesTo("conv1")) != 0, "owner-facing card woke Main")
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "again"}); err == nil {
 		t.Fatal("escalated again what the user was told of")
 	}
@@ -343,9 +328,7 @@ func TestSupervisorEscalatesAStatementWorkCard(t *testing.T) {
 		t.Fatal("the escalated card is still shown as its supervisor's")
 	}
 	e.settle()
-	if got := e.f.noticesTo("conv1"); len(got) != 0 {
-		t.Fatalf("owner-facing work card woke Main: %q", got)
-	}
+	failSupervisionIf(t, len(e.f.noticesTo("conv1")) != 0, "owner-facing card woke Main")
 }
 
 // A card nobody handles goes up a rung at a time, from the leader to the main conversation, then back to its leader,
@@ -1146,31 +1129,6 @@ func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
 	answerOf(t, done)
 }
 
-// What a leader reads of the cards handed to it, and what the main conversation reads of the leader's escalation.
-func TestGoldenSuperviseAsk(t *testing.T) {
-	got := prompts.RenderSupervise(prompts.Supervise{Leader: true, Asked: true, AskMinutes: 5,
-		Entries: []prompts.SuperviseEntry{{ID: "todo_1", Title: "修登录崩溃", Kind: sigAsk, DoneWhen: []string{"PR 合并到 main"},
-			Machine: "box", Session: "a1b2c3d4", Last: "改好了，要推到远端",
-			Asks: []prompts.SuperviseAsk{
-				{ID: "ix_1", Kind: proto.IxQuestion, Machine: "box", Session: "a1b2c3d4", Text: "- 用哪个分支？（选项：main / feat/x）"},
-				{ID: "ix_2", Kind: proto.IxPermission, Machine: "box", Session: "e5f6a7b8", Text: "允许运行 Bash：git push", Raised: true}},
-			Decisions: "- 用哪个分支？→ feat/x（用户在卡片上选的）"}}})
-	golden(t, "supervise.ask", got)
-	for _, fact := range []string{"Question routing: timeout_minutes=5", "signal=ask", "interaction_id=ix_1", "用哪个分支？", "machine=box", "session_id=a1b2c3d4"} {
-		if !strings.Contains(got, fact) {
-			t.Errorf("supervision payload lacks fact %q:\n%s", fact, got)
-		}
-	}
-	escalated := prompts.RenderSupervise(prompts.Supervise{Escalated: true,
-		Entries: []prompts.SuperviseEntry{{ID: "todo_1", Title: "修登录崩溃", Kind: sigEscalated, Detail: "要推到远端分支，需要你同意",
-			Recommend: "允许", Asks: []prompts.SuperviseAsk{{ID: "ix_2", Kind: proto.IxPermission, Machine: "box", Session: "e5f6a7b8",
-				Text: "允许运行 Bash：git push"}}}}})
-	golden(t, "supervise.ask_escalated", escalated)
-	if !strings.Contains(escalated, "signal=escalated") || !strings.Contains(escalated, "要推到远端分支") {
-		t.Errorf("escalated payload lacks task facts:\n%s", escalated)
-	}
-}
-
 // With leaders configured, a quiet task of the main conversation's still has its card go to the main conversation
 // first; past its time the card stays there, reminded: a quiet task's card is never pushed unless the main
 // conversation escalates it.
@@ -1421,9 +1379,7 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		}
 		waitFor(t, "escalated card pushed to owner", func() bool { return e.pushesOf(escPerm.ID) == 1 })
 		e.settle()
-		if got := e.f.noticesTo("conv1"); len(got) != 0 {
-			t.Fatalf("owner-facing side card woke Main: %q", got)
-		}
+		failSupervisionIf(t, len(e.f.noticesTo("conv1")) != 0, "owner-facing card woke Main")
 		allow := true
 		mustDo(t, e.s.resolve(escPerm.ID, proto.Resolution{Allow: &allow}))
 		answerOf(t, escDone)

@@ -1449,25 +1449,17 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false, false // decided meanwhile
 		}
 	case sigEscalated:
-		// Older managers queued a copy of every Agent card already handed to
-		// the owner. Even a still-open copy needs no action from Main.
+		// Older managers queued owner-facing cards as informational escalations.
 		if len(g.Cards) != 0 || st != reviewNeedsUser || ownerDecisionReturned(v) {
 			return prompts.SuperviseEntry{}, false, false
 		}
 		a, readable, found := s.askCopyReadable(t.ID)
-		if !readable {
-			return prompts.SuperviseEntry{}, false, true
+		decision := supervisequeue.Decision{
+			AskedAt: a.AskedAt, Held: a.ForBriefing, Posted: a.MessageID != "",
+			Pending: found && decisionOpen(&a, t) && a.AgentReply == nil && a.RecheckAt.IsZero(),
 		}
-		if !found || !decisionOpen(&a, t) || a.AgentReply != nil || !a.RecheckAt.IsZero() ||
-			a.MessageID != "" || g.Held != a.ForBriefing {
-			return prompts.SuperviseEntry{}, false, false
-		}
-		if !g.DecisionAskedAt.IsZero() {
-			if !a.AskedAt.Equal(g.DecisionAskedAt) {
-				return prompts.SuperviseEntry{}, false, false
-			}
-		} else if !g.At.IsZero() && a.AskedAt.After(g.At) {
-			return prompts.SuperviseEntry{}, false, false // legacy relay predates this decision
+		if !readable || !decision.NeedsMain(g.DecisionAskedAt, g.At, g.Held) {
+			return prompts.SuperviseEntry{}, false, !readable
 		}
 	case sigOverdue:
 		if b, ok := s.briefOfTodo(t.ID); !ok || b.Overdue == nil || st == reviewNeedsUser || st == reviewParked {

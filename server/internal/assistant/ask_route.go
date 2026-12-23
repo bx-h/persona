@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -620,33 +621,17 @@ func (s *Service) quietRemind(todo, to string, ix proto.Interaction, nth int) {
 
 // heldAsks are the cards of task todo waiting with conversation to, oldest first, as a supervision entry lists them.
 func (s *Service) heldAsks(todo, to string) []prompts.SuperviseAsk {
-	type held struct {
-		ix       proto.Interaction
-		step     int
-		reminded bool
-	}
-	var list []held
+	var list supervisequeue.HeldAsks
 	s.fleet.mu.Lock()
 	now := time.Now()
 	for _, p := range s.fleet.interactions {
-		if p.claimed || p.told || !p.answerDelivery.IsOpen() || !now.Before(p.ix.ExpiresAt) {
-			continue
-		}
 		if r := p.route; r != nil && r.todo == todo && r.at() == to && !r.shownInTurn() {
-			list = append(list, held{p.ix, r.step, r.reminded})
+			pending := !p.claimed && !p.told && p.answerDelivery.IsOpen()
+			list.Add(p.ix, r.step, r.reminded, pending, now)
 		}
 	}
 	s.fleet.mu.Unlock()
-	sort.Slice(list, func(i, j int) bool { return list[i].ix.CreatedAt.Before(list[j].ix.CreatedAt) })
-	out := make([]prompts.SuperviseAsk, 0, len(list))
-	for _, h := range list {
-		machine, session := s.machineName(h.ix.MachineID), short(h.ix.SessionID)
-		if h.ix.Agent == "codex" { // Native UUIDs may share a short prefix with their parent.
-			machine, session = h.ix.MachineID, h.ix.SessionID
-		}
-		out = append(out, prompts.SuperviseAsk{ID: h.ix.ID, Kind: h.ix.Kind, Machine: machine, Session: session, Text: noticeAsk(h.ix), Raised: h.step > 0, Reminded: h.reminded})
-	}
-	return out
+	return list.Render(s.machineName, noticeAsk)
 }
 
 // hasInFlightWakeAsk reports whether task todo has a pending card at rung to currently carried by an in-flight A2A
