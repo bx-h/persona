@@ -20,6 +20,7 @@ vi.hoisted(() => {
 import { initI18n, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { syncBrowserTimezone } from "../../lib/user-timezone";
+import { AssistantSettings } from "../settings/AssistantSettings";
 import { loadPages } from "../../lib/lazy-page";
 import { setRosterDefault } from "../../lib/manager-choice";
 import { DEFAULT_MEMORY_QUALITY_SETTINGS } from "../../lib/memory-quality";
@@ -173,7 +174,7 @@ async function renderSettings(path = "/settings?tab=knowledge") {
   await flush(12);
 }
 
-function installHubFetch(beforeSave?: () => Promise<Response | undefined>) {
+function installHubFetch(beforeSave?: () => Promise<Response | undefined>, beforeRead?: () => Promise<void>) {
   let assistantState = { ...SAMPLE_ASSISTANT, timezone_picked: false };
   let qualitySettings = { ...DEFAULT_MEMORY_QUALITY_SETTINGS };
   let kbSelection = structuredClone(SAMPLE_KB_SELECTION);
@@ -195,7 +196,9 @@ function installHubFetch(beforeSave?: () => Promise<Response | undefined>) {
       });
     }
     if (url.pathname.endsWith("/assistant") && method === "GET") {
-      return json(assistantState);
+      const snapshot = json(assistantState);
+      await beforeRead?.();
+      return snapshot;
     }
     if (url.pathname.endsWith("/assistant") && method === "PUT") {
       const failure = await beforeSave?.();
@@ -273,7 +276,7 @@ function installHubFetch(beforeSave?: () => Promise<Response | undefined>) {
   });
 
   vi.stubGlobal("fetch", fetchMock);
-  return { fetchMock, requests };
+  return { fetchMock, requests, profile: () => assistantState };
 }
 
 beforeAll(async () => {
@@ -373,6 +376,69 @@ describe("Assistant time zone", () => {
     await act(async () => alert()!.querySelector("button")!.click());
     expect(trigger().textContent).toContain("Follow device");
     expect(alert()).toBeNull();
+  });
+
+  function holdFirstSave(beforeRead?: () => Promise<void>) {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let first = true;
+    const hub = installHubFetch(async () => {
+      if (first) {
+        first = false;
+        await blocked;
+      }
+      return undefined;
+    }, beforeRead);
+    return { ...hub, release };
+  }
+
+  it("keeps queued choices in order across a settings remount", async () => {
+    const { profile, release } = holdFirstSave();
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await choose("Europe/Paris");
+    await act(async () => root.render(null));
+    await openSettings();
+    expect.soft(trigger().textContent).toContain("Europe/Paris");
+    await choose("Asia/Shanghai");
+    await act(async () => release());
+    expect.soft(profile().timezone).toBe("Asia/Shanghai");
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+  });
+
+  it("drops queued writes when credentials change", async () => {
+    setToken("session-a");
+    const { requests, release } = holdFirstSave();
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await choose("Europe/Paris");
+    await act(async () => root.render(null));
+    setToken("session-b");
+    await openSettings();
+    expect(trigger().textContent).toContain("Follow device");
+    await choose("Asia/Shanghai");
+    await act(async () => release());
+    expect(requests.filter(r => r.method === "PUT").map(r => r.body)).toEqual([
+      { timezone: "Asia/Tokyo", timezone_picked: true },
+      { timezone: "Asia/Shanghai", timezone_picked: true },
+    ]);
+    expect(trigger().textContent).toContain("Asia/Shanghai");
+  });
+
+  it.each(["current", "legacy"])("preserves a save confirmed during the reopened %s page profile read", async (page) => {
+    let finish!: () => void;
+    let reading = false;
+    const { release } = holdFirstSave(async () => {
+      if (reading) await new Promise<void>(resolve => { finish = resolve; });
+    });
+    await openSettings();
+    await choose("Asia/Tokyo");
+    await act(async () => root.render(null));
+    reading = true;
+    await act(async () => root.render(page === "legacy" ? <AssistantSettings /> : <SettingsV2Shell onToggleSidebar={() => {}} />));
+    await act(async () => release());
+    await act(async () => finish());
+    expect(trigger().textContent).toContain("Asia/Tokyo");
   });
 
   it("shows the last selection immediately and serializes rapid changes", async () => {

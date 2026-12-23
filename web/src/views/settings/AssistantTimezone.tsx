@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { t } from "../../i18n";
 import { credentialOwner, type api } from "../../lib/api";
 import { shownManager } from "../../lib/manager-choice";
@@ -23,17 +23,86 @@ function zoneLabel(timeZone: string, now: Date) {
   return timeZone;
 }
 
-export function AssistantTimezone({ manager, profile, scopedApi, onSaved }: {
-  manager: string;
+type SaveState = { pending?: Choice; failed?: Choice };
+type Listener = (state: SaveState, saved?: Choice) => void;
+
+// Both settings pages use the same write order, even while neither page is mounted.
+const writes = new Map<string, { tail: Promise<void>; pending: Choice }>();
+const listeners = new Map<string, Set<Listener>>();
+
+export function useAssistantTimezone<T extends Profile>(
+  manager: string, scopedApi: typeof api, setInfo: Dispatch<SetStateAction<T | null>>,
+) {
+  const owner = credentialOwner();
+  const key = JSON.stringify([owner, manager]);
+  const [state, setState] = useState<SaveState>({});
+  // A write can finish while the newly mounted page is still reading its profile.
+  const lastSaved = useRef<Choice | undefined>(undefined);
+  const startProfileRead = useCallback(() => {
+    const before = lastSaved.current;
+    return (profile: T) => {
+      const saved = lastSaved.current;
+      setInfo(before === saved ? profile : { ...profile, ...saved });
+    };
+  }, [setInfo]);
+
+  useEffect(() => {
+    const subscribers = listeners.get(key) ?? new Set<Listener>();
+    const receive: Listener = (next, saved) => {
+      setState(next);
+      if (saved) {
+        lastSaved.current = saved;
+        setInfo(current => current && { ...current, ...saved });
+      }
+    };
+    subscribers.add(receive);
+    listeners.set(key, subscribers);
+    setState({ pending: writes.get(key)?.pending });
+    return () => {
+      subscribers.delete(receive);
+      if (!subscribers.size) listeners.delete(key);
+    };
+  }, [key, setInfo]);
+
+  function save(choice: Choice) {
+    if (owner !== credentialOwner()) return;
+    const previous = writes.get(key)?.tail ?? Promise.resolve();
+    const tail = previous.then(async () => {
+      let confirmed: Choice | undefined;
+      try {
+        if (owner !== credentialOwner()) return;
+        const saved = await scopedApi<Profile>("/assistant", { method: "PUT", json: choice });
+        if (owner !== credentialOwner()) return;
+        if (saved.manager === manager && saved.timezone === choice.timezone && saved.timezone_picked === choice.timezone_picked) {
+          confirmed = choice;
+          const active = getState().assistant;
+          if (active && (active.manager || shownManager()) === manager) patchAssistant(choice);
+        }
+      } catch {
+        // Only surface a failure if there is no newer selection.
+      } finally {
+        const latest = writes.get(key);
+        if (latest?.tail === tail) writes.delete(key);
+        if (owner === credentialOwner()) {
+          const pending = writes.get(key)?.pending;
+          const failed = pending || confirmed ? undefined : choice;
+          listeners.get(key)?.forEach(receive => receive({ pending, failed }, confirmed));
+        }
+      }
+    });
+    writes.set(key, { tail, pending: choice });
+    listeners.get(key)?.forEach(receive => receive({ pending: choice }));
+  }
+
+  return { ...state, save, startProfileRead };
+}
+
+export function AssistantTimezone({ profile, timezone }: {
   profile: Profile;
-  scopedApi: typeof api;
-  onSaved: (choice: Choice) => void;
+  timezone: ReturnType<typeof useAssistantTimezone>;
 }) {
   const id = useId();
-  const owner = credentialOwner();
-  const [pending, setPending] = useState<Choice>();
-  const [failed, setFailed] = useState<Choice>();
-  const tail = useRef(Promise.resolve());
+  const { pending, failed, save } = timezone;
   const current = pending ?? profile;
   const zone = current.timezone || browserTimeZone();
   const extraZone = zones.includes(zone) ? undefined : zone;
@@ -44,30 +113,6 @@ export function AssistantTimezone({ manager, profile, scopedApi, onSaved }: {
     const now = new Date();
     return [...names].sort().map(value => ({ value, label: zoneLabel(value, now) }));
   }, [extraZone]);
-
-  function save(choice: Choice) {
-    setPending(choice);
-    setFailed(undefined);
-    // Serialize PUTs so an earlier request can never overwrite a later choice on the hub.
-    const write = tail.current.then(async () => {
-      if (owner !== credentialOwner()) return;
-      try {
-        const saved = await scopedApi<Profile>("/assistant", { method: "PUT", json: choice });
-        if (owner !== credentialOwner()) return;
-        if (saved.manager !== manager || saved.timezone !== choice.timezone || saved.timezone_picked !== choice.timezone_picked) {
-          throw new Error("Unconfirmed time zone");
-        }
-        onSaved(choice);
-        const active = getState().assistant;
-        if (active && (active.manager || shownManager()) === manager) patchAssistant(choice);
-      } catch {
-        if (write === tail.current && owner === credentialOwner()) setFailed(choice);
-      } finally {
-        if (write === tail.current) setPending(undefined);
-      }
-    });
-    tail.current = write;
-  }
 
   const device = current.timezone_picked ? undefined : zoneLabel(browserTimeZone(), new Date());
   return <>
