@@ -1449,8 +1449,25 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false, false // decided meanwhile
 		}
 	case sigEscalated:
-		if st != reviewNeedsUser && len(g.Cards) == 0 { // a leader's escalated cards are told as they were
-			return prompts.SuperviseEntry{}, false, false // decided meanwhile
+		// Older managers queued a copy of every Agent card already handed to
+		// the owner. Even a still-open copy needs no action from Main.
+		if len(g.Cards) != 0 || st != reviewNeedsUser || ownerDecisionReturned(v) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		a, readable, found := s.askCopyReadable(t.ID)
+		if !readable {
+			return prompts.SuperviseEntry{}, false, true
+		}
+		if !found || !decisionOpen(&a, t) || a.AgentReply != nil || !a.RecheckAt.IsZero() ||
+			a.MessageID != "" || g.Held != a.ForBriefing {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		if !g.DecisionAskedAt.IsZero() {
+			if !a.AskedAt.Equal(g.DecisionAskedAt) {
+				return prompts.SuperviseEntry{}, false, false
+			}
+		} else if !g.At.IsZero() && a.AskedAt.After(g.At) {
+			return prompts.SuperviseEntry{}, false, false // legacy relay predates this decision
 		}
 	case sigOverdue:
 		if b, ok := s.briefOfTodo(t.ID); !ok || b.Overdue == nil || st == reviewNeedsUser || st == reviewParked {
@@ -1709,7 +1726,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	s.briefEntry(ctx, t.ID, &e) // what was asked, in the owner's words (task_brief_digest.go)
 	if g.Kind == sigEscalated {
 		e.Recommend = g.Ask // the leader's recommendation (escalate)
-		e.Asks = g.Cards
 		e.Held, e.HeldTimeout = g.Held, g.HeldTimeout
 		e.Background = !s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() && !s.sideSupervisor(ctx, v.Supervisor) // only the background supervisor escalates a task neither a leader nor a side conversation supervises
 	}

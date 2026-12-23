@@ -627,8 +627,12 @@ func (s *Service) heldAsks(todo, to string) []prompts.SuperviseAsk {
 	}
 	var list []held
 	s.fleet.mu.Lock()
+	now := time.Now()
 	for _, p := range s.fleet.interactions {
-		if r := p.route; r != nil && !p.claimed && r.todo == todo && r.at() == to && !r.shownInTurn() {
+		if p.claimed || p.told || !p.answerDelivery.IsOpen() || !now.Before(p.ix.ExpiresAt) {
+			continue
+		}
+		if r := p.route; r != nil && r.todo == todo && r.at() == to && !r.shownInTurn() {
 			list = append(list, held{p.ix, r.step, r.reminded})
 		}
 	}
@@ -1118,10 +1122,8 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if esc.held {
 		s.logf("ask_escalate of task %s by %s: low-distraction mode, why_owner %q: %d card(s) to the Needs you list, not pushed", t.ID, self, p.WhyOwner, len(rung))
 	}
-	cards := make([]prompts.SuperviseAsk, 0, len(rung))
-	for _, ix := range rung {
-		cards = append(cards, prompts.SuperviseAsk{ID: ix.ID, Kind: ix.Kind, Machine: s.machineName(ix.MachineID), Session: short(ix.SessionID), Text: noticeAsk(ix)})
-	}
+	// ringAsks already handed these cards to the owner. Keep the audit record
+	// without scheduling a second conversation to handle the same question.
 	for _, ix := range rung {
 		s.recordAskEscalation(ix, self, t.ID, recommend, esc)
 	}
@@ -1130,11 +1132,6 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 		if relErr := s.releasePushes(ctx, self); relErr != nil {
 			s.logf("ask_escalate: fail-open release hold for %s also failed: %v", short(self), relErr)
 		}
-	}
-	if !main {
-		// The main conversation knows the user was asked, and what this leader recommends: it does not ask again.
-		cfg := s.settings(ctx)
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, To: cfg.Main, Key: "ask@" + rung[0].ID, Detail: reason, Ask: recommend, Cards: cards})
 	}
 	if esc.held {
 		return fmt.Sprintf("Low-distraction mode is on and this is not the user's alone (why_owner %q, no p0): %d card(s) of task %s "+"went to their Needs you list and briefing without a push, with your reason and recommendation. Their answers go to the "+

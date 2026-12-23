@@ -87,7 +87,7 @@ func TestRemedyToolsRefuseTheBackgroundSupervisor(t *testing.T) {
 }
 
 // The background supervisor asks the owner with task_review needs_user, a tool a round lists: the task waits for the
-// owner and the main conversation gets the escalated entry. With the Lark bot on the owner gets one decision card with
+// owner and only a missing card requires Main. With the Lark bot on the owner gets one decision card with
 // the recommendation and the answer says not to ask again; with it off no card goes out, and the answer has the
 // background supervisor push what is to decide with notify_user, once: never when the hub's own push already went out.
 func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
@@ -145,6 +145,13 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 						t.Errorf("the decision card lacks %q:\n%s", want, card)
 					}
 				}
+			}
+			if bot {
+				settleService(t, s)
+				if got := f.noticesTo("conv1"); len(got) != 0 {
+					t.Fatalf("posted decision woke Main: %q", got)
+				}
+				return
 			}
 			// Without a card the answer tells the background supervisor that the main conversation was told, and to
 			// push the decision with notify_user unless the hub's push went out: each answer's whole text is in
